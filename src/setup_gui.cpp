@@ -545,7 +545,8 @@ static void PaintApp(Graphics& g, REAL t) {
         auto row = [&](const std::wstring& k, const std::wstring& v, const Color& dot) {
             Text(g, k, rx, ry, 120, 20, 13, FontStyleRegular, C_FAINT);
             SolidBrush db(dot); FE(g, &db, rx + 124, ry + 6, 8, 8);
-            Text(g, v, rx + 138, ry, CW - 300, 20, 14, FontStyleBold, C_TEXT);
+            REAL vw = (REAL)(CX + CW) - (rx + 138) - 12;
+            Text(g, v, rx + 138, ry, vw, 20, v.size() > 22 ? 12.0f : 14.0f, FontStyleBold, C_TEXT);
             ry += 38;
         };
         row(L"Lock screen", active ? L"Active" : L"Not set up", active ? C_GREEN : C_RED);
