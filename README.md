@@ -1,48 +1,309 @@
-# KeyLink: iPhone se Windows PC unlock
+# KeyLink
 
-Windows ki lock screen (aur startup login) par QR code dikhta hai. Aap iPhone camera se scan karte hain, Face ID karte hain, aur PC unlock ho jata hai. **Same Wi-Fi ki zaroorat nahi.** Bas PC aur phone dono par internet hona chahiye.
+**Unlock your Windows PC with your iPhone — scan a QR code on the lock screen, confirm with Face ID, done.**
 
-## Kaise kaam karta hai
+KeyLink adds a passwordless sign-in option to the Windows logon and lock screen. It uses the same open standard that browsers use for *"Sign in with a passkey from another device"* (FIDO CTAP 2.2 hybrid transport), so **no app is required on the iPhone**: the built-in Camera recognises the code and opens the native iOS passkey sheet.
+
+> **Status:** v1.0.0 — working prototype. The original web-link flow has been verified end to end on real hardware. The native FIDO hybrid flow is implemented and passes its cryptographic self-tests; end-to-end testing with an iPhone is in progress.
+
+---
+
+## Contents
+
+- [Features](#features)
+- [How it works](#how-it-works)
+- [Architecture](#architecture)
+- [Security model](#security-model)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Usage](#usage)
+- [Building from source](#building-from-source)
+- [Project structure](#project-structure)
+- [Troubleshooting](#troubleshooting)
+- [Uninstalling](#uninstalling)
+- [Roadmap](#roadmap)
+- [Contact](#contact)
+
+---
+
+## Features
+
+- **Lock screen QR sign-in** — KeyLink is the default tile on the Windows logon and lock screen.
+- **No iPhone app** — uses the iPhone's built-in Camera and iCloud Keychain passkeys.
+- **Face ID protected** — every unlock requires user verification on the phone.
+- **Proximity check** — the phone must be physically near the PC (Bluetooth LE), so a photographed QR code cannot be used remotely.
+- **Works on any network** — PC and phone do not need to share a Wi-Fi network.
+- **Local verification** — the PC verifies every signature itself; no third-party server can unlock it.
+- **Password fallback** — the normal Windows password/PIN sign-in always remains available under *Sign-in options*.
+- **Standard Windows installer** — install wizard, Desktop and Start-menu shortcuts, removal from *Settings › Apps*.
+- **Desktop app** — status overview, pair additional iPhones, update the Windows account, lock the PC, uninstall.
+
+---
+
+## How it works
+
+### One-time setup (pairing)
+
+1. Install KeyLink with `KeyLinkSetup.exe`.
+2. Open the KeyLink app and enter the Windows account to sign in with.
+3. The app shows a `FIDO:/` QR code. Scan it with the iPhone Camera and choose **Save a passkey**.
+4. Face ID confirms. The iPhone creates a new key pair: the **private key stays in the iPhone's Secure Enclave / iCloud Keychain**, and only the **public key** is sent to the PC and stored.
+
+### Every unlock
+
+1. Lock the PC (`Win + L`). The KeyLink tile shows a `FIDO:/` QR code.
+2. Scan it with the iPhone Camera. The native passkey sheet appears. No browser opens.
+3. Confirm with Face ID.
+4. The iPhone announces itself over Bluetooth LE. The PC connects to it through the phone vendor's tunnel service.
+5. The PC sends a fresh random challenge. The iPhone signs it with the private key.
+6. The PC verifies the signature against the stored public key and signs the user in.
+
+---
+
+## Architecture
+
+### Components
+
+| Component | File(s) | Runs in | Responsibility |
+|---|---|---|---|
+| **Credential Provider** | `KeyLinkCP.dll` (`src/provider.cpp`) | `LogonUI.exe` (SYSTEM) | Adds the KeyLink tile to the logon/lock screen, renders the QR code, runs the hybrid transaction, verifies the assertion, and hands the credentials to Windows (LSA). |
+| **Hybrid transport** | `src/hybrid.h` | DLL and app | FIDO CTAP 2.2 hybrid client: QR payload, BLE advert discovery, tunnel WebSocket, Noise handshake, encrypted CTAP messaging. |
+| **Installer / App** | `KeyLinkSetup.exe` → installed as `KeyLink.exe` (`src/setup_gui.cpp`) | User session (elevated) | Setup wizard; desktop app for account setup, iPhone pairing (CTAP `makeCredential`), status, lock, and uninstall. |
+| **QR encoder** | `src/qrcode.h` | DLL and app | Dependency-free QR generator (numeric, alphanumeric and byte segments; ECC L/M). |
+| **Shared utilities** | `src/common.h` | DLL and app | SHA-256, ECDSA P-256 verification, DPAPI, encoding helpers, configuration storage. |
+| **Legacy relay** *(optional)* | `relay/worker.js` | Cloudflare Workers | The original web-link flow (Safari page + WebAuthn). No longer required by the hybrid flow. |
+
+### System diagram
+
 ```
-Lock screen (KeyLinkCP.dll)          Relay (Cloudflare, free)          iPhone (Safari, koi app nahi)
-  QR: https://relay/u#<random>  ───────────────────────────────────▶   camera scan → page khulta hai
-  long-poll /api/wait  ◀──────  signed answer  ◀──── /api/answer ◀──   Face ID passkey signature
-  signature verify (PC khud) → saved account se login
+┌──────────────────────────── Windows PC ────────────────────────────┐
+│                                                                     │
+│  LogonUI.exe                                                        │
+│  ┌───────────────────────────────────────────────┐                  │
+│  │ KeyLinkCP.dll  (ICredentialProvider)          │                  │
+│  │  • QR tile (FIDO:/…)                          │   HKLM\SOFTWARE\ │
+│  │  • BLE advert watcher (WinRT)  ◄──── BLE ─────┼──┐ KeyLink        │
+│  │  • Tunnel WebSocket (WinHTTP)  ◄──── TLS ─────┼─┐│ (SYSTEM/Admins)│
+│  │  • Noise KNpsk0 + AES-GCM                     │ ││  • public keys │
+│  │  • ECDSA P-256 verification ──────────────────┼─┼┼► • account    │
+│  │  • KERB_INTERACTIVE_UNLOCK_LOGON → LSA        │ ││  • DPAPI pwd   │
+│  └───────────────────────────────────────────────┘ ││               │
+│                                                    ││               │
+│  KeyLink.exe (desktop app) — pairing, settings ────┘│               │
+└─────────────────────────────────────────────────────┼───────────────┘
+                                                      │
+                     ┌────────────────────────┐       │   Bluetooth LE advert
+                     │  Tunnel service        │       │   (proximity proof)
+                     │  cable.auth.com (Apple)│       │
+                     │  cable.ua5v.com (Google)       │
+                     └───────────▲────────────┘       │
+                                 │ end-to-end encrypted (Noise)
+                     ┌───────────┴────────────────────┴───┐
+                     │ iPhone — Camera + iCloud Keychain  │
+                     │ passkey (rpId: keylink.app),       │
+                     │ Face ID user verification          │
+                     └────────────────────────────────────┘
 ```
-- Har QR sirf ek baar chalta hai aur har 3 minute mein badal jata hai.
-- PC signature ki jaanch us public key se karta hai jo pairing ke waqt save hui thi. Relay hack bhi ho jaye to wo PC unlock nahi kar sakta.
-- Windows password DPAPI se encrypted hai, aur registry key sirf SYSTEM aur Administrators parh sakte hain.
-- Normal password/PIN tile hamesha mojood rehta hai (fallback).
-- Passkey iCloud Keychain mein sync hoti hai, is liye usi Apple ID wale doosre iPhone bhi kaam karenge.
 
-## 1) Relay deploy karein (sirf ek dafa, free)
+### Unlock sequence
+
+```
+ PC (Credential Provider)                 iPhone                        Tunnel service
+ ────────────────────────                 ──────                        ──────────────
+ generate identity key + 16-byte secret
+ show QR  FIDO:/{pubkey, secret, …}  ───► Camera scans, passkey sheet
+                                          Face ID ✓
+ BLE watcher ◄─────────────────────────── encrypted advert (EID: nonce,
+ decrypt + HMAC-check EID                  routing id, tunnel domain)
+ wss://{domain}/cable/connect/{routing}/{tunnel-id} ◄──────────────────► bridge
+ Noise KNpsk0 handshake  ◄═══════════════ end-to-end encrypted ════════► (opaque)
+ CTAP getAssertion(rpId, random challenge) ──► sign with private key
+ verify ECDSA signature  ◄───────────────────  authenticatorData + signature
+ check rpId hash, UP + UV flags
+ LSA logon with stored account  ✓
+```
+
+### Protocol details
+
+| Layer | Implementation |
+|---|---|
+| QR payload | CBOR map `{0: compressed P-256 identity key, 1: 16-byte secret, 2: known tunnel domains, 3: timestamp, 4: false, 5: "ga" / "mc"}`, digit-encoded (7 bytes → 17 digits) after the `FIDO:/` prefix. |
+| Key derivation | HKDF-SHA256 over the QR secret: EID key (64 B), tunnel ID (16 B), PSK (32 B, salted with the decrypted advert). |
+| Proximity | BLE service data (UUID `0xFFF9`/`0xFDE2`): AES-256 block + 4-byte HMAC-SHA256 tag, decrypted with the EID key. |
+| Transport | WebSocket (`fido.cable` sub-protocol) to the tunnel domain announced in the advert. |
+| Handshake | `Noise_KNpsk0_P256_AESGCM_SHA256`. The PC is the initiator, its static key is the QR identity key. |
+| Messages | AES-256-GCM, 32-byte padding granularity, CTAP message type prefix. |
+| CTAP | `authenticatorMakeCredential` (pairing, ES256, resident key) and `authenticatorGetAssertion` (unlock). |
+| Verification | `SHA-256(rpId)` match, User Present + User Verified flags, ECDSA P-256 over `authenticatorData ‖ clientDataHash` (Windows CNG). |
+| Windows logon | `KERB_INTERACTIVE_UNLOCK_LOGON` serialization via the Negotiate package (logon and unlock scenarios). |
+
+### Configuration storage
+
+`HKLM\SOFTWARE\KeyLink` (access restricted to **SYSTEM** and **Administrators**):
+
+| Value | Type | Contents |
+|---|---|---|
+| `User`, `Domain` | `REG_SZ` | Windows account to sign in |
+| `Password` | `REG_BINARY` | Password encrypted with DPAPI (machine scope) |
+| `Keys` | `REG_MULTI_SZ` | Paired passkey public keys (`x:y` hex, P-256) |
+| `KeyFormat` | `REG_DWORD` | `2` = FIDO hybrid keys |
+
+Diagnostic log: `C:\ProgramData\KeyLink\keylink.log`
+
+---
+
+## Security model
+
+| Threat | Mitigation |
+|---|---|
+| Someone photographs the QR code | The phone must be within Bluetooth range of the PC, and each QR code contains a fresh secret valid for one session (rotated every 3 minutes). |
+| Replay of an old response | Every unlock signs a new random 32-byte challenge. |
+| Compromised tunnel service | Traffic is end-to-end encrypted (Noise). The PC verifies the passkey signature locally, so the tunnel cannot forge an unlock. |
+| Stolen iPhone | Signing requires Face ID / device passcode. |
+| Password exposure on disk | Stored with DPAPI in a registry key readable only by SYSTEM and Administrators. |
+| KeyLink failure | The standard Windows sign-in options remain available at all times. |
+
+**Note:** if the Windows account has no password, anyone at the PC can still sign in through the normal Windows tile. KeyLink adds a sign-in method; it does not remove existing ones. Set a Windows password for real protection.
+
+---
+
+## Requirements
+
+| | |
+|---|---|
+| PC | Windows 10 (1809+) or Windows 11, 64-bit |
+| Bluetooth | Bluetooth LE adapter, turned on |
+| Network | Internet access on the PC (also at the lock screen) |
+| Phone | iPhone with iOS 16 or later, passkeys / iCloud Keychain enabled. Android 9+ with Google Password Manager should also work. |
+| Build | Visual Studio 2022 Build Tools (Desktop development with C++), Windows 10/11 SDK |
+
+---
+
+## Installation
+
+1. Download or build `KeyLinkSetup.exe`.
+2. Run it and approve the administrator prompt.
+3. Follow the wizard: **Welcome → Install location → Installing → Finish**.
+4. Leave **Launch KeyLink** checked and click **Finish**.
+
+KeyLink is installed to `C:\Program Files\KeyLink` by default, with shortcuts on the Desktop and in the Start menu.
+
+---
+
+## Usage
+
+### First launch
+
+1. **Windows account:** confirm the username and enter the Windows password (not the PIN). Accounts without a password can use **No password**.
+2. **Pair iPhone:** scan the QR code with the iPhone Camera, tap **Save a passkey** and confirm with Face ID. Keep Bluetooth on and the phone near the PC.
+
+### Unlocking
+
+1. Press `Win + L`, or click **Lock PC now** in the app.
+2. Scan the QR code on the KeyLink tile with the iPhone Camera.
+3. Confirm with Face ID. The PC unlocks.
+
+### Managing
+
+| Action | Where |
+|---|---|
+| See status (lock screen, paired iPhones, account, Bluetooth) | KeyLink app → **Overview** |
+| Pair another iPhone | KeyLink app → **Add iPhone** |
+| Windows password changed | KeyLink app → **Account** |
+| Remove KeyLink | KeyLink app → **Uninstall**, or *Settings › Apps › KeyLink* |
+
+---
+
+## Building from source
+
 ```powershell
-cd relay
-npx wrangler login
-npx wrangler deploy
-```
-Ye ek URL dega, jaise `https://keylink.NAME.workers.dev`. Ye URL setup mein lagega.
-
-## 2) Build karein
-Visual Studio 2022 Build Tools ("Desktop development with C++") chahiye. Phir:
-```powershell
+git clone https://github.com/hammadansar49-prog/iphone-pc-unlocker-.git
+cd iphone-pc-unlocker-
 .\build.bat
 ```
-Isse ek hi file banegi: `out\KeyLinkSetup.exe` (graphical installer, lock screen DLL iske andar hai).
-Relay ka URL `src\config.h` mein `KL_DEFAULT_RELAY` hai. Pakka relay banne par wahan badal kar dobara build karein.
 
-## 3) Kisi bhi PC par install
-Sirf `KeyLinkSetup.exe` us PC par copy karke double-click karein. Ye wizard khulega:
-1. **Welcome**: "Install" dabayein.
-2. **Windows account**: username pehle se bhara hota hai. Windows password daalein (PIN nahi).
-3. **Pair iPhone**: screen ka QR iPhone camera se scan karein, "Passkey banayein" dabayein aur Face ID karein.
-4. **Finish**: Win+L dabayein, "KeyLink" tile chunein, QR scan karein aur Face ID karein. PC unlock ho jayega.
+Output: `out\KeyLinkSetup.exe`, a single-file installer with the credential provider DLL embedded as a resource.
 
-KeyLink `C:\Program Files\KeyLink` mein install hota hai.
-Hatane ke liye: Settings › Apps › KeyLink › Uninstall.
-Doosra iPhone jodne ke liye setup dobara chalayein.
+Optional tools:
 
-## Note
-- Pehle Virtual Machine mein test karein.
-- Windows password badlein to setup dobara chalayein.
-- Startup par login screen tak PC ka internet chalna chahiye. Ethernet aur saved Wi-Fi aam tor par chalte hain.
+```powershell
+# crypto self-tests (HKDF, AES-GCM, ECDH, Noise, Crypter, QR payload, Bluetooth check)
+cl /EHsc /std:c++17 /utf-8 /MT /DUNICODE /D_UNICODE tools\hybtest.cpp /Fe:out\hybtest.exe
+out\hybtest.exe
+```
+
+```powershell
+# regenerate the application icon
+powershell -ExecutionPolicy Bypass -File tools\make_icon.ps1
+```
+
+> **Tip:** test credential providers in a virtual machine first. A faulty provider can affect the logon screen, although Windows always keeps its built-in sign-in options.
+
+---
+
+## Project structure
+
+```
+├── build.bat              Build script (DLL + installer)
+├── src/
+│   ├── provider.cpp       Credential Provider (lock screen tile, logon serialization)
+│   ├── provider.def       DLL exports
+│   ├── hybrid.h           FIDO CTAP 2.2 hybrid transport (BLE, tunnel, Noise, CTAP, CBOR)
+│   ├── setup_gui.cpp      Installer wizard + KeyLink desktop app
+│   ├── common.h           Crypto, encoding, DPAPI, config helpers
+│   ├── qrcode.h           QR code encoder
+│   ├── config.h           Version and build settings
+│   ├── setup.rc           Resources (embedded DLL, icon)
+│   └── keylink.ico        Application icon
+├── tools/
+│   ├── hybtest.cpp        Crypto self-tests
+│   ├── qrtest.cpp         QR encoder scan test
+│   └── make_icon.ps1      Icon generator
+└── relay/                 Legacy web-link relay (Cloudflare Worker), optional
+    ├── worker.js
+    └── wrangler.toml
+```
+
+---
+
+## Troubleshooting
+
+All components write to `C:\ProgramData\KeyLink\keylink.log`.
+
+| Symptom | What to check |
+|---|---|
+| KeyLink tile not on the lock screen | The app shows **Lock screen: Active**. The log contains `SetUsageScenario … config=ok keys=N`. |
+| Tile says *Turn on Bluetooth* | Enable Bluetooth on the PC. |
+| Camera does not show the passkey sheet | iOS 16+, iCloud Keychain on, scan the code straight on. |
+| Stuck at *Connecting…* | PC internet access; log lines starting with `ws:` or `handshake:`. |
+| *This passkey is not paired with this PC* | Pair the iPhone again in the app. |
+| *KeyLink could not sign in* | The Windows password changed. Update it in the app → **Account**. |
+| App shows **0 paired** after an update | Passkeys from the old web-link flow are not compatible. Pair again. |
+
+---
+
+## Uninstalling
+
+- **Settings › Apps › KeyLink › Uninstall**, or
+- KeyLink app → **Uninstall**
+
+This removes the credential provider, configuration, files and shortcuts. Files still loaded by the lock screen are removed at the next restart.
+
+---
+
+## Roadmap
+
+- End-to-end validation of the hybrid flow on iOS and Android
+- Signed installer and DLL (Authenticode)
+- Optional *KeyLink only* mode (hide other sign-in tiles)
+- Multiple Windows accounts per PC
+- Multi-language UI
+
+---
+
+## Contact
+
+**Developer contact:** [hammadansar49@gmail.com](mailto:hammadansar49@gmail.com)<br>
+**Repository:** [github.com/hammadansar49-prog/iphone-pc-unlocker-](https://github.com/hammadansar49-prog/iphone-pc-unlocker-)
+
+Bug reports and feature requests are welcome via GitHub Issues or email.
