@@ -26,11 +26,34 @@ static HINSTANCE g_hinst = nullptr;
 
 enum FieldId { FI_QR = 0, FI_TITLE, FI_STATUS, FI_COUNT };
 
+// CPFG_CREDENTIAL_PROVIDER_LOGO / _LABEL: icon + name shown under "Sign-in options"
+static const GUID KL_CPFG_LOGO = { 0x2d837775, 0xf6cd, 0x464e, { 0xa7, 0x45, 0x48, 0x2f, 0xd0, 0xb4, 0x74, 0x93 } };
+static const GUID KL_CPFG_LABEL = { 0x286bbff3, 0xbad4, 0x438f, { 0xb0, 0x07, 0x79, 0xb7, 0x26, 0x7c, 0x3d, 0x48 } };
+
 static const CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR s_fields[FI_COUNT] = {
-    { FI_QR, CPFT_TILE_IMAGE, (LPWSTR)L"QR", GUID_NULL },
-    { FI_TITLE, CPFT_LARGE_TEXT, (LPWSTR)L"KeyLink", GUID_NULL },
+    { FI_QR, CPFT_TILE_IMAGE, (LPWSTR)L"KeyLink", KL_CPFG_LOGO },
+    { FI_TITLE, CPFT_LARGE_TEXT, (LPWSTR)L"KeyLink", KL_CPFG_LABEL },
     { FI_STATUS, CPFT_SMALL_TEXT, (LPWSTR)L"Status", GUID_NULL },
 };
+
+// Diagnostic log: C:\ProgramData\KeyLink\keylink.log (kept under 256 KB)
+static void Log(const std::wstring& msg) {
+    wchar_t dir[MAX_PATH];
+    if (!GetEnvironmentVariableW(L"ProgramData", dir, MAX_PATH)) wcscpy_s(dir, L"C:\\ProgramData");
+    std::wstring d = std::wstring(dir) + L"\\KeyLink";
+    CreateDirectoryW(d.c_str(), nullptr);
+    std::wstring path = d + L"\\keylink.log";
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) && fa.nFileSizeLow > 256 * 1024) DeleteFileW(path.c_str());
+    HANDLE f = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t ts[64];
+    swprintf_s(ts, L"%04d-%02d-%02d %02d:%02d:%02d  ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    std::string line = ToUtf8(ts + msg) + "\r\n";
+    DWORD w; WriteFile(f, line.data(), (DWORD)line.size(), &w, nullptr);
+    CloseHandle(f);
+}
 
 // ---------------------------------------------------------------- QR bitmap
 // Windows 10 crops the tile image into a circle, so the QR is kept inside the inscribed square.
@@ -173,7 +196,7 @@ public:
         return S_OK;
     }
     IFACEMETHODIMP GetStringValue(DWORD id, LPWSTR* ppsz) override {
-        if (id == FI_TITLE) return SHStrDupW(L"KeyLink (iPhone)", ppsz);
+        if (id == FI_TITLE) return SHStrDupW(L"KeyLink", ppsz);
         if (id == FI_STATUS) {
             EnterCriticalSection(&_cs);
             HRESULT hr = SHStrDupW(_status.c_str(), ppsz);
@@ -207,7 +230,9 @@ public:
         *ppszOptionalStatusText = nullptr;
         *icon = CPSI_NONE;
         if (ntsStatus != 0) {
-            SHStrDupW(L"KeyLink: login fail. Password badla hai? KeyLinkSetup.exe dobara chalayein.", ppszOptionalStatusText);
+            wchar_t hex[16]; swprintf_s(hex, L"0x%08X", (unsigned)ntsStatus);
+            Log(std::wstring(L"Windows rejected the sign-in, status ") + hex);
+            SHStrDupW(L"KeyLink could not sign in. Did the Windows password change? Open KeyLink and set it again.", ppszOptionalStatusText);
             *icon = CPSI_ERROR;
         }
         return S_OK;
@@ -244,7 +269,10 @@ public:
 
     IFACEMETHODIMP SetUsageScenario(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus, DWORD) override {
         if (cpus != CPUS_LOGON && cpus != CPUS_UNLOCK_WORKSTATION) return E_NOTIMPL;
-        if (!LoadConfig(_cfg) || _cfg.keys.empty() || _cfg.passwordBlob.empty()) return E_NOTIMPL; // not set up: hide tile
+        bool loaded = LoadConfig(_cfg);
+        Log(L"SetUsageScenario cpus=" + std::to_wstring((int)cpus) + L" config=" + (loaded ? L"ok" : L"missing") +
+            L" keys=" + std::to_wstring(_cfg.keys.size()) + L" password=" + (_cfg.passwordBlob.empty() ? L"missing" : L"ok"));
+        if (!loaded || _cfg.keys.empty() || _cfg.passwordBlob.empty()) return E_NOTIMPL; // not set up: hide tile
         _cpus = cpus;
         if (!_cred) { _cred = new (std::nothrow) Credential(); if (!_cred) return E_OUTOFMEMORY; }
         _cred->cpus = cpus;
@@ -282,7 +310,7 @@ public:
     }
     IFACEMETHODIMP GetCredentialCount(DWORD* pdwCount, DWORD* pdwDefault, BOOL* pbAuto) override {
         *pdwCount = 1;
-        *pdwDefault = approved ? 0 : CREDENTIAL_PROVIDER_NO_DEFAULT;
+        *pdwDefault = 0; // KeyLink is the default tile; password stays under "Sign-in options"
         *pbAuto = approved ? TRUE : FALSE;
         return S_OK;
     }
@@ -328,7 +356,7 @@ private:
             HBITMAP bmp = nullptr;
             try { bmp = RenderQr(url); } catch (...) {}
             _cred->SetQr(bmp);
-            _cred->SetStatus(L"iPhone camera se QR scan karein aur Face ID se confirm karein.");
+            _cred->SetStatus(L"Scan with your iPhone camera, then confirm with Face ID.");
 
             ULONGLONG deadline = GetTickCount64() + 3 * 60 * 1000; // new QR every 3 minutes
             std::wstring waitUrl = _cfg.relayUrl + L"/api/wait?sid=" + ToWide(sid);
@@ -337,13 +365,15 @@ private:
                 int st = HttpPost(waitUrl, "", resp, 30000);
                 if (_stop) break;
                 if (st == 0 || st >= 500) {
-                    _cred->SetStatus(L"Internet nahi mila. Thodi der mein dobara koshish... (password se bhi login kar sakte hain)");
+                    Log(L"relay unreachable, http=" + std::to_wstring(st));
+                    _cred->SetStatus(L"No internet connection. Retrying… You can also sign in with your password.");
                     Sleep2(3000);
                     continue;
                 }
                 if (st != 200) continue; // 204 = nothing yet
                 if (VerifyAssertion(_cfg, resp, sid)) {
-                    _cred->SetStatus(L"Face ID confirm ho gaya. Unlock ho raha hai...");
+                    Log(L"assertion verified, signing in");
+                    _cred->SetStatus(L"Face ID confirmed. Unlocking…");
                     approved = true;
                     EnterCriticalSection(&_cs);
                     if (_events) _events->CredentialsChanged(_ctx);
@@ -351,7 +381,8 @@ private:
                     // wait until LogonUI consumes the credential (or 20s), then rotate QR
                     for (int i = 0; i < 100 && approved && !_stop; i++) Sleep(200);
                 } else {
-                    _cred->SetStatus(L"Ghalat ya unknown iPhone. Naya QR bana rahe hain...");
+                    Log(L"assertion rejected: " + ToWide(resp.substr(0, 300)));
+                    _cred->SetStatus(L"This iPhone is not paired with this PC. Showing a new code…");
                     Sleep2(2000);
                 }
                 break; // either way: new session (sid used once)
@@ -378,7 +409,7 @@ HRESULT Credential::GetSerialization(CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPO
     *ppszOptionalStatusText = nullptr;
     *icon = CPSI_NONE;
     if (!provider || !provider->approved) {
-        SHStrDupW(L"Pehle iPhone se QR scan karein.", ppszOptionalStatusText);
+        SHStrDupW(L"Scan the QR code with your iPhone first.", ppszOptionalStatusText);
         return S_OK;
     }
     provider->approved = false;
@@ -386,7 +417,7 @@ HRESULT Credential::GetSerialization(CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPO
     const Config& cfg = provider->cfg();
     Bytes plain;
     if (!DpapiUnprotect(cfg.passwordBlob, plain)) {
-        SHStrDupW(L"KeyLink: saved password nahi khula. Setup dobara chalayein.", ppszOptionalStatusText);
+        SHStrDupW(L"KeyLink could not read the saved account. Open KeyLink and set it again.", ppszOptionalStatusText);
         *icon = CPSI_ERROR;
         *pcpgsr = CPGSR_NO_CREDENTIAL_FINISHED;
         return S_OK;
