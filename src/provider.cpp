@@ -1,10 +1,11 @@
 // KeyLink — Windows Credential Provider.
-// Shows a QR code on the Windows logon / lock screen. The phone scans it, confirms with
-// Face ID (passkey), the signed answer comes back through the internet relay, this DLL
-// verifies the signature locally and then logs the saved Windows account in.
+// Shows a FIDO:/ QR code on the Windows logon / lock screen. The iPhone camera opens its native
+// passkey sheet, Face ID signs the request, the answer arrives over the FIDO hybrid transport
+// (Bluetooth proximity + tunnel server), this DLL verifies it and logs the saved account in.
 #define SECURITY_WIN32
 #include "common.h"
 #include "qrcode.h"
+#include "hybrid.h"
 #include <credentialprovider.h>
 #include <ntsecapi.h>
 #include <security.h>
@@ -60,8 +61,8 @@ static void Log(const std::wstring& msg) {
 static HBITMAP RenderQr(const std::string& text) {
     const int W = 192;
     qr::Code code = qr::encode(text);
-    int total = code.size + 8; // quiet zone 4
-    int inner = (int)(W * 0.70);
+    int total = code.size + 4; // quiet zone 2
+    int inner = (int)(W * 0.80);
     int px = std::max(1, inner / total);
     int drawn = px * total;
     int off = (W - drawn) / 2;
@@ -79,7 +80,7 @@ static HBITMAP RenderQr(const std::string& text) {
     uint32_t* p = (uint32_t*)bits;
     for (int y = 0; y < W; y++)
         for (int x = 0; x < W; x++) {
-            int mx = (x - off) / px - 4, my = (y - off) / px - 4;
+            int mx = (x - off) / px - 2, my = (y - off) / px - 2;
             bool dark = x >= off && y >= off && mx >= 0 && my >= 0 && mx < code.size && my < code.size && code.get(mx, my);
             p[y * W + x] = dark ? 0xFF000000 : 0xFFFFFFFF;
         }
@@ -349,43 +350,46 @@ private:
 
     void Run() {
         if (!_cred) return;
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
         while (!_stop) {
             approved = false;
-            std::string sid = B64UrlEncode(RandomBytes(16)); // also the WebAuthn challenge
-            std::string url = ToUtf8(_cfg.relayUrl) + "/u#" + sid;
-            HBITMAP bmp = nullptr;
-            try { bmp = RenderQr(url); } catch (...) {}
-            _cred->SetQr(bmp);
             _cred->SetStatus(L"Scan with your iPhone camera, then confirm with Face ID.");
-
-            ULONGLONG deadline = GetTickCount64() + 3 * 60 * 1000; // new QR every 3 minutes
-            std::wstring waitUrl = _cfg.relayUrl + L"/api/wait?sid=" + ToWide(sid);
-            while (!_stop && GetTickCount64() < deadline) {
-                std::string resp;
-                int st = HttpPost(waitUrl, "", resp, 30000);
-                if (_stop) break;
-                if (st == 0 || st >= 500) {
-                    Log(L"relay unreachable, http=" + std::to_wstring(st));
-                    _cred->SetStatus(L"No internet connection. Retrying… You can also sign in with your password.");
-                    Sleep2(3000);
-                    continue;
-                }
-                if (st != 200) continue; // 204 = nothing yet
-                if (VerifyAssertion(_cfg, resp, sid)) {
-                    Log(L"assertion verified, signing in");
-                    _cred->SetStatus(L"Face ID confirmed. Unlocking…");
-                    approved = true;
-                    EnterCriticalSection(&_cs);
-                    if (_events) _events->CredentialsChanged(_ctx);
-                    LeaveCriticalSection(&_cs);
-                    // wait until LogonUI consumes the credential (or 20s), then rotate QR
-                    for (int i = 0; i < 100 && approved && !_stop; i++) Sleep(200);
-                } else {
-                    Log(L"assertion rejected: " + ToWide(resp.substr(0, 300)));
-                    _cred->SetStatus(L"This iPhone is not paired with this PC. Showing a new code…");
-                    Sleep2(2000);
-                }
-                break; // either way: new session (sid used once)
+            Bytes cdh = RandomBytes(32);
+            hyb::Callbacks cb;
+            cb.stop = &_stop;
+            cb.showQr = [this](const std::string& qr) {
+                HBITMAP bmp = nullptr;
+                try { bmp = RenderQr(qr); } catch (...) {}
+                _cred->SetQr(bmp);
+            };
+            cb.status = [this](const std::wstring& s) { _cred->SetStatus(s); };
+            cb.log = [](const std::wstring& s) { Log(s); };
+            Bytes resp;
+            std::wstring err;
+            bool ok = hyb::Transact("ga", hyb::MakeGetAssertion(cdh), 180, cb, resp, err); // new QR every 3 minutes
+            if (_stop) break;
+            if (!ok) {
+                if (err == L"timeout") continue;
+                Log(L"hybrid failed: " + err);
+                _cred->SetStatus(err.find(L"Bluetooth") != std::wstring::npos
+                                     ? L"Turn on Bluetooth on this PC to unlock with iPhone. You can also sign in with your password."
+                                     : L"Could not connect to the iPhone (" + err + L"). Showing a new code…");
+                Sleep2(4000);
+                continue;
+            }
+            std::wstring why;
+            if (hyb::VerifyGetAssertion(_cfg, resp, cdh, why)) {
+                Log(L"passkey verified, signing in");
+                _cred->SetStatus(L"Face ID confirmed. Unlocking…");
+                approved = true;
+                EnterCriticalSection(&_cs);
+                if (_events) _events->CredentialsChanged(_ctx);
+                LeaveCriticalSection(&_cs);
+                for (int i = 0; i < 100 && approved && !_stop; i++) Sleep(200);
+            } else {
+                Log(L"passkey rejected: " + why);
+                _cred->SetStatus(L"This passkey is not paired with this PC. Open KeyLink to add your iPhone.");
+                Sleep2(4000);
             }
         }
     }

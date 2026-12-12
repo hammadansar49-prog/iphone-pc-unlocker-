@@ -268,7 +268,7 @@ inline bool LoadConfig(Config& c) {
     }
     RegCloseKey(k);
     while (!c.relayUrl.empty() && c.relayUrl.back() == L'/') c.relayUrl.pop_back();
-    return !c.relayUrl.empty() && !c.user.empty();
+    return !c.user.empty();
 }
 
 inline std::string HostOf(const std::wstring& url) {

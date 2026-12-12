@@ -11,7 +11,7 @@ cd /d "%~dp0"
 if not exist out mkdir out
 cl /nologo /O2 /EHsc /std:c++17 /utf-8 /W3 /MT /DUNICODE /D_UNICODE /LD src\provider.cpp /Fo:out\ /Fe:out\KeyLinkCP.dll /link /DEF:src\provider.def || exit /b 1
 rc /nologo /fo out\setup.res src\setup.rc || exit /b 1
-cl /nologo /O2 /EHsc /std:c++17 /utf-8 /W3 /MT /DUNICODE /D_UNICODE src\setup_gui.cpp out\setup.res /Fo:out\ /Fe:out\KeyLinkSetup.exe /link /SUBSYSTEM:WINDOWS /MANIFESTUAC:"level='requireAdministrator' uiAccess='false'" || exit /b 1
+cl /nologo /O2 /EHsc /std:c++17 /utf-8 /W3 /MT /DUNICODE /D_UNICODE src\setup_gui.cpp out\setup.res /Fo:out\ /Fe:out\KeyLinkSetup.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:"level='requireAdministrator' uiAccess='false'" || exit /b 1
 del out\*.obj out\*.exp out\*.lib out\*.res 2>nul
 echo.
 echo Build OK: out\KeyLinkSetup.exe (single-file installer, DLL inside)

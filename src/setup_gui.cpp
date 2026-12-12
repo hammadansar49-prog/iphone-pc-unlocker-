@@ -1,19 +1,22 @@
-// KeyLinkSetup.exe — graphical installer for KeyLink.
-//   KeyLinkSetup.exe                 -> setup wizard
-//   KeyLinkSetup.exe uninstall       -> remove KeyLink (used by Apps & Features)
-//   KeyLinkSetup.exe /relay=https://… -> use another relay
+// KeyLink — installer and desktop app in one executable.
+//   KeyLinkSetup.exe            -> classic setup wizard (Welcome, Location, Installing, Finish)
+//   KeyLink.exe /app            -> KeyLink desktop app (first run: Windows account + pair iPhone)
+//   KeyLink.exe uninstall       -> remove KeyLink (used by Settings > Apps)
 #define SECURITY_WIN32
 #include "common.h"
 #include "qrcode.h"
+#include "hybrid.h"
 #include "config.h"
 #include <sddl.h>
 #include <security.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <objidl.h>
 #include <gdiplus.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <atomic>
+#include <mutex>
 #include <cmath>
 
 #pragma comment(lib, "gdiplus.lib")
@@ -28,38 +31,63 @@ using namespace Gdiplus;
 
 static const wchar_t* CLSID_STR = L"{7A3E9C51-4B2D-4F8A-9C6E-1D2B3F4A5E60}";
 static const wchar_t* UNINSTALL_KEY = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\KeyLink";
+static const wchar_t* CP_KEY = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Providers\\";
 
-// ---- palette (same as the design canvas)
+// ---- dark palette (app, banner)
 static const Color C_BG(255, 0x0D, 0x10, 0x14), C_SIDE(255, 0x11, 0x15, 0x1B), C_SURF(255, 0x15, 0x1A, 0x21),
     C_LINE(255, 0x23, 0x2A, 0x33), C_TEXT(255, 0xE8, 0xEB, 0xEF), C_MUTED(255, 0xA3, 0xAD, 0xB9),
     C_FAINT(255, 0x8C, 0x96, 0xA3), C_BRASS(255, 0xD9, 0xA4, 0x41), C_GREEN(255, 0x3F, 0xBF, 0x7F),
-    C_RED(255, 0xF8, 0x71, 0x71), C_DIM(255, 0x3A, 0x44, 0x52), C_CHIP(255, 0x1E, 0x25, 0x2E);
+    C_RED(255, 0xF8, 0x71, 0x71), C_DIM(255, 0x3A, 0x44, 0x52), C_CHIP(255, 0x1E, 0x25, 0x2E),
+    C_SOFT(255, 0xC9, 0xD0, 0xD8);
+// ---- light palette (installer)
+static const Color L_BG(255, 0xFF, 0xFF, 0xFF), L_TEXT(255, 0x11, 0x18, 0x27), L_MUTED(255, 0x4B, 0x55, 0x63),
+    L_BAR(255, 0xF3, 0xF4, 0xF6), L_LINE(255, 0xE5, 0xE7, 0xEB), L_BORDER(255, 0xD1, 0xD5, 0xDB),
+    L_GREEN(255, 0x16, 0x8A, 0x4E), L_RED(255, 0xC2, 0x41, 0x0C);
 static COLORREF Ref(const Color& c) { return RGB(c.GetR(), c.GetG(), c.GetB()); }
 
-enum Page { P_WELCOME, P_ACCOUNT, P_PAIR, P_DONE, P_APP };
-enum { ID_NEXT = 101, ID_BACK = 102, ID_USER = 103, ID_PASS = 104, ID_NOPASS = 105, ID_ADD = 106, ID_UNINST = 107, ID_ACCT = 108 };
-static HWND g_nopass, g_add, g_uninst, g_acct;
-static bool g_app = false;          // running as the installed KeyLink desktop app (/app)
-static int g_relayOk = -1;          // -1 checking, 0 offline, 1 online
-static Config g_cfg;
+enum Page { I_WELCOME, I_LOCATION, I_PROGRESS, I_DONE, P_ACCOUNT, P_PAIR, P_APP };
+enum { ID_NEXT = 101, ID_BACK, ID_CANCEL, ID_BROWSE, ID_PATH, ID_LAUNCH, ID_USER, ID_PASS, ID_NOPASS, ID_ADD, ID_ACCT, ID_UNINST };
 #define WM_PAIRED (WM_APP + 1)
-#define WM_NETERR (WM_APP + 2)
-#define WM_RELAY (WM_APP + 3)
+#define WM_BT (WM_APP + 2)
+
+static const int W = 760, H = 500, SIDE = 236, BAR = 64;
+static const int CX = SIDE + 44, CW = W - CX - 44;
+
+static HWND g_wnd, g_next, g_back, g_cancel, g_browse, g_path, g_launch, g_user, g_pass, g_nopass, g_add, g_acct, g_uninst;
+static HFONT g_font;
+static HBRUSH g_fieldBrush, g_whiteBrush;
+static Page g_page = I_WELCOME;
+static bool g_app = false, g_needReboot = false;
+static std::wstring g_installDir, g_err;
+static DWORD g_t0, g_pageT0;
+static Config g_cfg;
+static int g_fidoKeys = 0, g_bt = -1;          // paired FIDO iPhones; Bluetooth -1 unknown / 0 off / 1 on
+static float g_progress = 0;
+static int g_installStep = 0;
+static bool g_installOk = false;
+
+static std::mutex g_mu;                        // guards g_qr / g_status (pairing thread)
+static qr::Code g_qr;
+static std::wstring g_status;
+static std::atomic<bool>* g_pairStop = nullptr;
+
 static bool Hover(HWND h) { return GetWindowLongPtrW(h, GWLP_USERDATA) != 0; }
 
-static const int W = 780, H = 500, SIDE = 230, CX = SIDE + 44, CW = W - CX - 44;
-
-static HWND g_wnd, g_next, g_back, g_user, g_pass;
-static HFONT g_editFont;
-static HBRUSH g_fieldBrush;
-static Page g_page = P_WELCOME;
-static std::wstring g_relay = KL_DEFAULT_RELAY, g_err, g_status;
-static qr::Code g_qr;
-static std::string g_sid;
-static std::atomic<bool> g_cancel{ false };
-static HANDLE g_pairThread;
-static bool g_hasKeys = false, g_needReboot = false;
-static DWORD g_t0, g_doneT0;
+// ---------------------------------------------------------------- logging (shared log with the lock screen)
+static void AppLog(const std::wstring& msg) {
+    wchar_t dir[MAX_PATH];
+    if (!GetEnvironmentVariableW(L"ProgramData", dir, MAX_PATH)) wcscpy_s(dir, L"C:\\ProgramData");
+    std::wstring d = std::wstring(dir) + L"\\KeyLink";
+    CreateDirectoryW(d.c_str(), nullptr);
+    HANDLE f = CreateFileW((d + L"\\keylink.log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t ts[64];
+    swprintf_s(ts, L"%04d-%02d-%02d %02d:%02d:%02d  [app] ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    std::string line = ToUtf8(ts + msg) + "\r\n";
+    DWORD w; WriteFile(f, line.data(), (DWORD)line.size(), &w, nullptr);
+    CloseHandle(f);
+}
 
 // ---------------------------------------------------------------- registry / install helpers
 static void SetStr(HKEY k, const wchar_t* n, const std::wstring& v) {
@@ -81,63 +109,28 @@ static HKEY OpenCfgWrite() {
     }
     return k;
 }
-static std::wstring InstallDir() {
-    PWSTR p = nullptr;
-    std::wstring d = L"C:\\Program Files";
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &p))) { d = p; CoTaskMemFree(p); }
-    return d + L"\\KeyLink";
+static DWORD ReadCfgDword(const wchar_t* name) {
+    DWORD v = 0, sz = sizeof(v);
+    RegGetValueW(HKEY_LOCAL_MACHINE, QRU_REG_KEY, name, RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, nullptr, &v, &sz);
+    return v;
 }
-static std::wstring SelfPath() {
-    wchar_t p[MAX_PATH];
-    GetModuleFileNameW(nullptr, p, MAX_PATH);
-    return p;
-}
-
-static bool SaveKey(const std::string& resp) {
-    Bytes x, y;
-    if (!FromHex(JsonStr(resp, "x"), x) || !FromHex(JsonStr(resp, "y"), y) || x.size() != 32 || y.size() != 32) return false;
-    Config cur;
-    LoadConfig(cur);
-    cur.keys.push_back(ToWide(ToHex(x)) + L":" + ToWide(ToHex(y)));
-    std::wstring multi;
-    for (auto& e : cur.keys) { multi += e; multi += L'\0'; }
-    multi += L'\0';
-    HKEY k = OpenCfgWrite();
-    if (!k) return false;
-    RegSetValueExW(k, L"Keys", 0, REG_MULTI_SZ, (const BYTE*)multi.data(), (DWORD)(multi.size() * sizeof(wchar_t)));
-    RegCloseKey(k);
-    return true;
-}
-
-static bool WriteEmbeddedDll(const std::wstring& path) {
-    HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(1), RT_RCDATA);
-    if (!r) return false;
-    HGLOBAL g = LoadResource(nullptr, r);
-    const void* data = LockResource(g);
-    DWORD size = SizeofResource(nullptr, r);
-    auto write = [&](const std::wstring& p) {
-        HANDLE f = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (f == INVALID_HANDLE_VALUE) return false;
-        DWORD w = 0;
-        BOOL ok = WriteFile(f, data, size, &w, nullptr) && w == size;
-        CloseHandle(f);
-        return ok == TRUE;
-    };
-    if (write(path)) return true;
-    // in use by the lock screen: replace after reboot
-    std::wstring tmp = path + L".new";
-    if (!write(tmp)) return false;
-    MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_DELAY_UNTIL_REBOOT);
-    g_needReboot = true;
-    return true;
-}
-
 static std::wstring KnownFolder(REFKNOWNFOLDERID id) {
     PWSTR p = nullptr;
     std::wstring s;
     if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p))) { s = p; CoTaskMemFree(p); }
     return s;
 }
+static std::wstring DefaultInstallDir() { std::wstring pf = KnownFolder(FOLDERID_ProgramFiles); return (pf.empty() ? L"C:\\Program Files" : pf) + L"\\KeyLink"; }
+static std::wstring InstalledDir() {
+    wchar_t buf[MAX_PATH] = {}; DWORD sz = sizeof(buf);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, UNINSTALL_KEY, L"InstallLocation", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, nullptr, buf, &sz) == ERROR_SUCCESS && buf[0])
+        return buf;
+    return DefaultInstallDir();
+}
+static std::wstring SelfPath() { wchar_t p[MAX_PATH]; GetModuleFileNameW(nullptr, p, MAX_PATH); return p; }
+static std::wstring DesktopLink() { return KnownFolder(FOLDERID_PublicDesktop) + L"\\KeyLink.lnk"; }
+static std::wstring StartLink() { return KnownFolder(FOLDERID_CommonPrograms) + L"\\KeyLink.lnk"; }
+
 static void MakeShortcut(const std::wstring& lnk, const std::wstring& target, const std::wstring& args) {
     IShellLinkW* sl = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&sl))) return;
@@ -149,104 +142,173 @@ static void MakeShortcut(const std::wstring& lnk, const std::wstring& target, co
     if (SUCCEEDED(sl->QueryInterface(IID_IPersistFile, (void**)&pf))) { pf->Save(lnk.c_str(), TRUE); pf->Release(); }
     sl->Release();
 }
-static std::wstring DesktopLink() { return KnownFolder(FOLDERID_PublicDesktop) + L"\\KeyLink.lnk"; }
-static std::wstring StartLink() { return KnownFolder(FOLDERID_CommonPrograms) + L"\\KeyLink.lnk"; }
 
-static bool DoInstall(std::wstring& err) {
-    std::wstring dir = InstallDir();
-    CreateDirectoryW(dir.c_str(), nullptr);
-    std::wstring dll = dir + L"\\KeyLinkCP.dll", exe = dir + L"\\KeyLink.exe";
-    DeleteFileW((dir + L"\\KeyLinkSetup.exe").c_str()); // older layout
-    if (!WriteEmbeddedDll(dll)) { err = L"Could not write KeyLinkCP.dll to " + dir; return false; }
-    if (_wcsicmp(SelfPath().c_str(), exe.c_str()) != 0) CopyFileW(SelfPath().c_str(), exe.c_str(), FALSE);
+static bool WriteEmbeddedDll(const std::wstring& path) {
+    HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(1), RT_RCDATA);
+    if (!r) return false;
+    const void* data = LockResource(LoadResource(nullptr, r));
+    DWORD size = SizeofResource(nullptr, r);
+    auto write = [&](const std::wstring& p) {
+        HANDLE f = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return false;
+        DWORD w = 0;
+        BOOL ok = WriteFile(f, data, size, &w, nullptr) && w == size;
+        CloseHandle(f);
+        return ok == TRUE;
+    };
+    if (write(path)) return true;
+    std::wstring tmp = path + L".new";   // in use by the lock screen: replace after reboot
+    if (!write(tmp)) return false;
+    MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_DELAY_UNTIL_REBOOT);
+    g_needReboot = true;
+    return true;
+}
 
-    std::wstring clsidKey = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + CLSID_STR;
-    HKEY k = CreateKey(clsidKey);
-    if (!k) { err = L"COM registration failed."; return false; }
-    SetStr(k, nullptr, L"KeyLink"); RegCloseKey(k);
-    k = CreateKey(clsidKey + L"\\InprocServer32");
-    if (!k) { err = L"COM registration failed."; return false; }
-    SetStr(k, nullptr, dll); SetStr(k, L"ThreadingModel", L"Apartment"); RegCloseKey(k);
-    k = CreateKey(std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Providers\\") + CLSID_STR);
-    if (!k) { err = L"Credential provider registration failed."; return false; }
-    SetStr(k, nullptr, L"KeyLink"); RegCloseKey(k);
-
-    k = CreateKey(UNINSTALL_KEY);
-    if (k) {
-        SetStr(k, L"DisplayName", L"KeyLink");
-        SetStr(k, L"DisplayVersion", KL_VERSION);
-        SetStr(k, L"Publisher", L"KeyLink");
-        SetStr(k, L"InstallLocation", dir);
-        SetStr(k, L"DisplayIcon", exe);
-        SetStr(k, L"UninstallString", L"\"" + exe + L"\" uninstall");
-        SetDword(k, L"NoModify", 1);
-        SetDword(k, L"NoRepair", 1);
-        RegCloseKey(k);
+// One install step at a time so the progress page can show them. Returns false + g_err on failure.
+static bool InstallStep(int step) {
+    std::wstring dir = g_installDir, dll = dir + L"\\KeyLinkCP.dll", exe = dir + L"\\KeyLink.exe";
+    switch (step) {
+    case 0: // copy files
+        SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+        if (!WriteEmbeddedDll(dll)) { g_err = L"Could not write files to " + dir; return false; }
+        if (_wcsicmp(SelfPath().c_str(), exe.c_str()) != 0 && !CopyFileW(SelfPath().c_str(), exe.c_str(), FALSE)) {
+            g_err = L"Could not copy KeyLink.exe to " + dir; return false;
+        }
+        return true;
+    case 1: { // register the lock screen sign-in
+        std::wstring clsidKey = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + CLSID_STR;
+        HKEY k = CreateKey(clsidKey);
+        if (!k) { g_err = L"Could not register KeyLink (COM)."; return false; }
+        SetStr(k, nullptr, L"KeyLink"); RegCloseKey(k);
+        k = CreateKey(clsidKey + L"\\InprocServer32");
+        if (!k) { g_err = L"Could not register KeyLink (COM)."; return false; }
+        SetStr(k, nullptr, dll); SetStr(k, L"ThreadingModel", L"Apartment"); RegCloseKey(k);
+        k = CreateKey(std::wstring(CP_KEY) + CLSID_STR);
+        if (!k) { g_err = L"Could not register the lock screen sign-in."; return false; }
+        SetStr(k, nullptr, L"KeyLink"); RegCloseKey(k);
+        return true;
     }
-    MakeShortcut(DesktopLink(), exe, L"/app");
-    MakeShortcut(StartLink(), exe, L"/app");
-    // remove a copy left by the old console installer
-    std::wstring old = L"C:\\Windows\\System32\\KeyLinkCP.dll";
-    if (GetFileAttributesW(old.c_str()) != INVALID_FILE_ATTRIBUTES && !DeleteFileW(old.c_str()))
-        MoveFileExW(old.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    case 2: // shortcuts
+        MakeShortcut(DesktopLink(), exe, L"/app");
+        MakeShortcut(StartLink(), exe, L"/app");
+        return true;
+    case 3: { // Settings > Apps entry
+        HKEY k = CreateKey(UNINSTALL_KEY);
+        if (k) {
+            SetStr(k, L"DisplayName", L"KeyLink");
+            SetStr(k, L"DisplayVersion", KL_VERSION);
+            SetStr(k, L"Publisher", L"KeyLink");
+            SetStr(k, L"InstallLocation", dir);
+            SetStr(k, L"DisplayIcon", exe);
+            SetStr(k, L"UninstallString", L"\"" + exe + L"\" uninstall");
+            SetDword(k, L"NoModify", 1);
+            SetDword(k, L"NoRepair", 1);
+            SetDword(k, L"EstimatedSize", 1200);
+            RegCloseKey(k);
+        }
+        for (const wchar_t* old : { L"C:\\Windows\\System32\\KeyLinkCP.dll" })
+            if (GetFileAttributesW(old) != INVALID_FILE_ATTRIBUTES && !DeleteFileW(old)) MoveFileExW(old, nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        return true;
+    }
+    }
     return true;
 }
 
 static bool Uninstall(HWND owner = nullptr) {
-    if (MessageBoxW(owner, L"Remove KeyLink from this PC?\n\nYour normal password sign-in is not affected.", L"KeyLink",
+    if (MessageBoxW(owner, L"Remove KeyLink from this PC?\n\nYour normal Windows sign-in is not affected.", L"KeyLink",
                     MB_YESNO | MB_ICONQUESTION) != IDYES) return false;
+    std::wstring dir = InstalledDir();
     DeleteFileW(DesktopLink().c_str());
     DeleteFileW(StartLink().c_str());
-    RegDeleteTreeW(HKEY_LOCAL_MACHINE, (std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Providers\\") + CLSID_STR).c_str());
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, (std::wstring(CP_KEY) + CLSID_STR).c_str());
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, (std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + CLSID_STR).c_str());
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, QRU_REG_KEY);
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, UNINSTALL_KEY);
-    std::wstring dir = InstallDir();
     for (const wchar_t* f : { L"\\KeyLinkCP.dll", L"\\KeyLink.exe", L"\\KeyLinkSetup.exe" }) {
         std::wstring p = dir + f;
         if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
         if (!DeleteFileW(p.c_str())) MoveFileExW(p.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
     }
     if (!RemoveDirectoryW(dir.c_str())) MoveFileExW(dir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-    MessageBoxW(owner, L"KeyLink has been removed.", L"KeyLink", MB_OK | MB_ICONINFORMATION);
+    MessageBoxW(owner, L"KeyLink has been removed from this PC.", L"KeyLink", MB_OK | MB_ICONINFORMATION);
     return true;
 }
 
-static DWORD WINAPI RelayCheckThread(void*) {
-    std::string resp;
-    int st = HttpPost(g_relay + L"/u", "", resp, 10000);
-    PostMessageW(g_wnd, WM_RELAY, st == 200 ? 1 : 0, 0);
+// ---------------------------------------------------------------- app state
+static void ReloadConfig() {
+    g_cfg = Config();
+    LoadConfig(g_cfg);
+    g_fidoKeys = ReadCfgDword(L"KeyFormat") == 2 ? (int)g_cfg.keys.size() : 0;
+}
+static bool SaveFidoKey(const Bytes& x, const Bytes& y) {
+    Config cur;
+    LoadConfig(cur);
+    if (ReadCfgDword(L"KeyFormat") != 2) cur.keys.clear(); // keys from the old web-link pairing don't work with FIDO
+    cur.keys.push_back(ToWide(ToHex(x)) + L":" + ToWide(ToHex(y)));
+    std::wstring multi;
+    for (auto& e : cur.keys) { multi += e; multi += L'\0'; }
+    multi += L'\0';
+    HKEY k = OpenCfgWrite();
+    if (!k) return false;
+    RegSetValueExW(k, L"Keys", 0, REG_MULTI_SZ, (const BYTE*)multi.data(), (DWORD)(multi.size() * sizeof(wchar_t)));
+    SetDword(k, L"KeyFormat", 2);
+    RegCloseKey(k);
+    return true;
+}
+
+static DWORD WINAPI BtThread(void*) {
+    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    PostMessageW(g_wnd, WM_BT, hyb::BluetoothAvailable() ? 1 : 0, 0);
     return 0;
 }
 
-// ---------------------------------------------------------------- pairing thread
-static DWORD WINAPI PairThread(void*) {
-    std::wstring url = g_relay + L"/api/wait?sid=" + ToWide(g_sid);
-    while (!g_cancel) {
-        std::string resp;
-        int st = HttpPost(url, "", resp, 30000);
-        if (g_cancel) break;
-        if (st == 200) {
-            PostMessageW(g_wnd, WM_PAIRED, SaveKey(resp) ? 1 : 0, 0);
-            return 0;
+// Pairing: FIDO makeCredential over the hybrid transport.
+static DWORD WINAPI PairThread(void* p) {
+    auto* stop = (std::atomic<bool>*)p;
+    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    wchar_t cn[MAX_COMPUTERNAME_LENGTH + 1]; DWORD cl = MAX_COMPUTERNAME_LENGTH + 1;
+    GetComputerNameW(cn, &cl);
+    std::string pc = ToUtf8(cn);
+    while (!*stop) {
+        hyb::Callbacks cb;
+        cb.stop = stop;
+        cb.showQr = [](const std::string& q) { std::lock_guard<std::mutex> l(g_mu); g_qr = qr::encode(q); g_status = L"Waiting for iPhone"; };
+        cb.status = [](const std::wstring& s) { std::lock_guard<std::mutex> l(g_mu); g_status = s; };
+        cb.log = AppLog;
+        Bytes req = hyb::MakeMakeCredential(RandomBytes(32), RandomBytes(16), "KeyLink - " + pc, "KeyLink - " + pc);
+        Bytes resp; std::wstring err;
+        if (!hyb::Transact("mc", req, 180, cb, resp, err)) {
+            if (*stop) break;
+            if (err == L"timeout") continue;
+            AppLog(L"pairing failed: " + err);
+            { std::lock_guard<std::mutex> l(g_mu); g_status = err + L" — showing a new code…"; }
+            for (int i = 0; i < 30 && !*stop; i++) Sleep(100);
+            continue;
         }
-        if (st == 0 || st >= 400) { PostMessageW(g_wnd, WM_NETERR, 0, 0); Sleep(3000); }
+        Bytes x, y;
+        if (!hyb::ParseNewCredential(resp, x, y, err)) {
+            AppLog(L"pairing: " + err);
+            std::lock_guard<std::mutex> l(g_mu); g_status = err;
+            continue;
+        }
+        bool ok = SaveFidoKey(x, y);
+        AppLog(ok ? L"iPhone paired" : L"pairing: could not save key");
+        if (!*stop) PostMessageW(g_wnd, WM_PAIRED, ok ? 1 : 0, 0);
+        break;
     }
+    delete stop;
     return 0;
 }
+static void StopPairing() { if (g_pairStop) { *g_pairStop = true; g_pairStop = nullptr; } }
 static void StartPairing() {
-    g_cancel = false;
-    g_sid = B64UrlEncode(RandomBytes(16));
-    g_qr = qr::encode(ToUtf8(g_relay) + "/p#" + g_sid);
-    g_status = L"Waiting for iPhone";
-    g_pairThread = CreateThread(nullptr, 0, PairThread, nullptr, 0, nullptr);
-}
-static void StopPairing() {
-    g_cancel = true;
-    if (g_pairThread) { CloseHandle(g_pairThread); g_pairThread = nullptr; }
+    StopPairing();
+    { std::lock_guard<std::mutex> l(g_mu); g_qr = qr::Code(); g_status = L"Preparing…"; }
+    g_pairStop = new std::atomic<bool>(false);
+    HANDLE t = CreateThread(nullptr, 0, PairThread, g_pairStop, 0, nullptr);
+    if (t) CloseHandle(t);
 }
 
-// ---------------------------------------------------------------- drawing
+// ---------------------------------------------------------------- drawing helpers
 static void FE(Graphics& g, const Brush* b, REAL x, REAL y, REAL w, REAL h) { g.FillEllipse(b, x, y, w, h); }
 static void DE(Graphics& g, const Pen* p, REAL x, REAL y, REAL w, REAL h) { g.DrawEllipse(p, x, y, w, h); }
 static void FR(Graphics& g, const Brush* b, REAL x, REAL y, REAL w, REAL h) { g.FillRectangle(b, x, y, w, h); }
@@ -260,12 +322,10 @@ static void RoundPath(GraphicsPath& p, REAL x, REAL y, REAL w, REAL h, REAL r) {
     p.CloseFigure();
 }
 static void FillRound(Graphics& g, const Color& c, REAL x, REAL y, REAL w, REAL h, REAL r) {
-    GraphicsPath p; RoundPath(p, x, y, w, h, r);
-    SolidBrush b(c); g.FillPath(&b, &p);
+    GraphicsPath p; RoundPath(p, x, y, w, h, r); SolidBrush b(c); g.FillPath(&b, &p);
 }
 static void StrokeRound(Graphics& g, const Color& c, REAL x, REAL y, REAL w, REAL h, REAL r, REAL width = 1) {
-    GraphicsPath p; RoundPath(p, x, y, w, h, r);
-    Pen pen(c, width); g.DrawPath(&pen, &p);
+    GraphicsPath p; RoundPath(p, x, y, w, h, r); Pen pen(c, width); g.DrawPath(&pen, &p);
 }
 static void Text(Graphics& g, const std::wstring& s, REAL x, REAL y, REAL w, REAL h, REAL size, int style, const Color& c,
                  StringAlignment align = StringAlignmentNear) {
@@ -277,7 +337,6 @@ static void Text(Graphics& g, const std::wstring& s, REAL x, REAL y, REAL w, REA
     RectF r(x, y, w, h);
     g.DrawString(s.c_str(), -1, &f, r, &fmt, &b);
 }
-
 static void KeyMark(Graphics& g, REAL x, REAL y, REAL s) {
     Pen p(C_BRASS, 2.4f * s);
     p.SetStartCap(LineCapRound); p.SetEndCap(LineCapRound);
@@ -286,17 +345,15 @@ static void KeyMark(Graphics& g, REAL x, REAL y, REAL s) {
     DL(g, &p, x + 21 * s, y + 14 * s, x + 21 * s, y + 18 * s);
     DL(g, &p, x + 25 * s, y + 14 * s, x + 25 * s, y + 17 * s);
 }
-
-// Padlock. open: 0 = closed, 1 = shackle lifted/rotated. ringSpin < 0 = no spinner.
-static void Padlock(Graphics& g, REAL cx, REAL cy, REAL s, REAL open, const Color& body, REAL ringSpin, const Color& ringColor) {
+// Padlock. open: 0 closed .. 1 shackle lifted. ringSpin < 0: no spinner; full = full ring in ringColor.
+static void Padlock(Graphics& g, REAL cx, REAL cy, REAL s, REAL open, const Color& body, REAL ringSpin, const Color& ringColor, bool full = false) {
     Pen ring(C_LINE, 2 * s);
     DE(g, &ring, cx - 30 * s, cy - 30 * s, 60 * s, 60 * s);
     if (ringSpin >= 0) {
         Pen arc(ringColor, 2.4f * s);
         arc.SetStartCap(LineCapRound); arc.SetEndCap(LineCapRound);
-        g.DrawArc(&arc, cx - 30 * s, cy - 30 * s, 60 * s, 60 * s, ringSpin, ringColor.GetValue() == C_GREEN.GetValue() ? 359.9f : 80);
+        g.DrawArc(&arc, cx - 30 * s, cy - 30 * s, 60 * s, 60 * s, ringSpin, full ? 359.9f : 80);
     }
-    // shackle: rotate around its right foot, lift up
     GraphicsState st = g.Save();
     REAL pivotX = cx + 8 * s, pivotY = cy - 2 * s;
     g.TranslateTransform(pivotX, pivotY - 5 * s * open);
@@ -315,79 +372,111 @@ static void Padlock(Graphics& g, REAL cx, REAL cy, REAL s, REAL open, const Colo
     FE(g, &hole, cx - 2.4f * s, cy + 3 * s, 4.8f * s, 4.8f * s);
     FR(g, &hole, cx - 1 * s, cy + 5 * s, 2 * s, 5 * s);
 }
-
 static REAL Ease(REAL t) { t = std::max(0.0f, std::min(1.0f, t)); return 1 - (1 - t) * (1 - t) * (1 - t); }
+// closed -> opens -> closes loop
+static REAL LoopOpen(REAL t, REAL period, REAL closedFor) {
+    REAL c = fmodf(t, period), o = closedFor;
+    return c < o ? 0 : c < o + 0.6f ? Ease((c - o) / 0.6f) : c < period - 0.6f ? 1 : 1 - Ease((c - (period - 0.6f)) / 0.6f);
+}
+static void CheckMark(Graphics& g, REAL cx, REAL cy, const Color& fill, const Color& stroke) {
+    SolidBrush gb(fill); FE(g, &gb, cx - 9, cy - 9, 18, 18);
+    Pen ck(stroke, 2); ck.SetStartCap(LineCapRound); ck.SetEndCap(LineCapRound);
+    PointF pts[] = { {cx - 4, cy}, {cx - 1, cy + 3}, {cx + 4, cy - 3} };
+    g.DrawLines(&ck, pts, 3);
+}
 
-static void Paint(HDC hdc) {
-    Graphics g(hdc);
-    g.SetSmoothingMode(SmoothingModeAntiAlias);
-    g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
-    REAL t = (GetTickCount() - g_t0) / 1000.0f;
+// ---------------------------------------------------------------- installer painting (light)
+static const wchar_t* STEP_NAMES[4] = { L"Copying files", L"Registering the lock screen sign-in", L"Creating shortcuts", L"Adding KeyLink to Settings › Apps" };
 
+static void PaintInstaller(Graphics& g, REAL t) {
+    SolidBrush bg(L_BG); FR(g, &bg, 0, 0, W, H);
+    // banner
+    SolidBrush ban(C_BG); FR(g, &ban, 0, 0, SIDE, H);
+    KeyMark(g, 28, 30, 1);
+    Text(g, L"KeyLink", 64, 33, 150, 24, 17, FontStyleBold, C_TEXT);
+    REAL open; Color lockBody = C_TEXT; REAL spin = -1; bool full = false; Color ringC = C_BRASS;
+    if (g_page == I_DONE) {
+        REAL dt = (GetTickCount() - g_pageT0) / 1000.0f;
+        open = Ease((dt - 0.3f) / 0.7f); lockBody = open > 0.5f ? C_GREEN : C_TEXT; spin = 0; full = true; ringC = C_GREEN;
+    } else if (g_page == I_PROGRESS) {
+        open = 0; spin = fmodf(t * 360, 360);
+    } else {
+        open = LoopOpen(t, 3.4f, 1.4f); lockBody = open > 0.5f ? C_GREEN : C_TEXT; spin = open == 0 ? fmodf(t * 300, 360) : -1;
+    }
+    Padlock(g, SIDE / 2.0f, 196, 1.9f, open, lockBody, spin, ringC, full);
+    Text(g, L"Unlock Windows with your iPhone and Face ID.", 28, 270, SIDE - 56, 60, 14, FontStyleRegular, C_SOFT, StringAlignmentCenter);
+    Text(g, std::wstring(L"Version ") + KL_VERSION, 28, H - 40, SIDE - 56, 20, 12, FontStyleRegular, C_FAINT, StringAlignmentCenter);
+
+    // bottom bar
+    SolidBrush bar(L_BAR); FR(g, &bar, SIDE, H - BAR, W - SIDE, BAR);
+    Pen ln(L_LINE, 1); DL(g, &ln, SIDE, H - BAR, W, H - BAR);
+
+    auto title = [&](const wchar_t* s) { Text(g, s, CX, 42, CW, 40, 24, FontStyleBold, L_TEXT); };
+    auto body = [&](const std::wstring& s, REAL y, REAL h = 80) { Text(g, s, CX, y, CW, h, 14, FontStyleRegular, L_MUTED); };
+
+    if (g_page == I_WELCOME) {
+        title(L"Welcome to KeyLink Setup");
+        body(L"Setup will install KeyLink on this computer.", 96, 24);
+        body(L"KeyLink adds an iPhone sign-in to the Windows lock screen. Scan the QR code with your iPhone camera, confirm with Face ID, and your PC unlocks. No app is needed on the iPhone.", 130, 70);
+        body(L"It is recommended that you close all other applications before continuing.", 214, 44);
+        body(L"Click Next to continue.", 268, 24);
+    } else if (g_page == I_LOCATION) {
+        title(L"Choose install location");
+        body(L"Setup will install KeyLink in the following folder. To install in a different folder, click Browse and select another folder.", 96, 50);
+        Text(g, L"Destination folder", CX, 166, CW, 20, 13, FontStyleBold, L_TEXT);
+        FillRound(g, L_BG, CX, 190, CW - 122, 40, 6);
+        StrokeRound(g, L_BORDER, CX, 190, CW - 122, 40, 6);
+        body(L"Space required: 1.2 MB", 246, 22);
+        if (!g_err.empty()) Text(g, g_err, CX, 276, CW, 40, 13, FontStyleRegular, L_RED);
+    } else if (g_page == I_PROGRESS) {
+        title(L"Installing");
+        body(L"Please wait while KeyLink is being installed.", 96, 24);
+        FillRound(g, L_LINE, CX, 142, CW, 10, 5);
+        if (g_progress > 0.01f) FillRound(g, C_BRASS, CX, 142, std::max(10.0f, CW * g_progress), 10, 5);
+        int cur = std::min(3, g_installStep);
+        Text(g, g_progress >= 1 ? L"Completed" : STEP_NAMES[cur] + std::wstring(L"…"), CX, 160, CW, 20, 13, FontStyleRegular, L_MUTED);
+        for (int i = 0; i < 4; i++) {
+            REAL y = 204 + i * 32.0f;
+            bool done = i < g_installStep || g_progress >= 1;
+            if (done) CheckMark(g, CX + 9, y + 10, L_GREEN, L_BG);
+            else { Pen p(L_BORDER, 2); DE(g, &p, CX + 1, y + 2, 16, 16); }
+            Text(g, STEP_NAMES[i], CX + 30, y, CW - 30, 22, 14, FontStyleRegular, done ? L_TEXT : L_MUTED);
+        }
+    } else if (g_page == I_DONE) {
+        title(L"KeyLink is installed");
+        body(L"KeyLink has been installed on this computer. Open KeyLink to connect your Windows account and your iPhone.", 96, 50);
+        if (g_needReboot) Text(g, L"Restart your PC once to finish updating the lock screen sign-in.", CX, 238, CW, 40, 13, FontStyleBold, L_RED);
+        body(L"KeyLink is on your desktop and in the Start menu. You can remove it at any time from Settings › Apps.", 274, 50);
+    }
+}
+
+// ---------------------------------------------------------------- app painting (dark)
+static void PaintApp(Graphics& g, REAL t) {
     SolidBrush bg(C_BG); FR(g, &bg, 0, 0, W, H);
     SolidBrush side(C_SIDE); FR(g, &side, 0, 0, SIDE, H);
     Pen line(C_LINE, 1); DL(g, &line, SIDE, 0, SIDE, H);
-
     KeyMark(g, 26, 22, 1);
-    Text(g, g_app ? L"KeyLink" : L"KeyLink Setup", 62, 26, 160, 24, 16, FontStyleBold, C_TEXT);
+    Text(g, L"KeyLink", 62, 26, 160, 24, 16, FontStyleBold, C_TEXT);
 
-    if (g_app) {
-        const wchar_t* nav[] = { L"Overview", L"Add iPhone", L"Windows account" };
-        int sel = g_page == P_PAIR ? 1 : g_page == P_ACCOUNT ? 2 : 0;
-        for (int i = 0; i < 3; i++) {
-            REAL y = 92 + i * 46.0f;
-            if (i == sel) FillRound(g, C_CHIP, 16, y - 10, SIDE - 32, 40, 10);
-            SolidBrush db(i == sel ? C_BRASS : C_DIM); FE(g, &db, 36, y + 6, 8, 8);
-            Text(g, nav[i], 60, y, 160, 22, 14, i == sel ? FontStyleBold : FontStyleRegular, i == sel ? C_TEXT : C_MUTED);
-        }
-        Text(g, std::wstring(L"Version ") + KL_VERSION, 24, H - 44, SIDE - 44, 20, 12, FontStyleRegular, C_FAINT);
-    }
-    const wchar_t* steps[] = { L"Welcome", L"Windows account", L"Pair iPhone", L"Finish" };
-    for (int i = 0; i < (g_app ? 0 : 4); i++) {
+    const wchar_t* nav[] = { L"Overview", L"Add iPhone", L"Windows account" };
+    int sel = g_page == P_PAIR ? 1 : g_page == P_ACCOUNT ? 2 : 0;
+    for (int i = 0; i < 3; i++) {
         REAL y = 92 + i * 46.0f;
-        bool cur = i == (int)g_page, done = i < (int)g_page || (g_page == P_DONE && i == 3);
-        if (cur) FillRound(g, C_CHIP, 16, y - 10, SIDE - 32, 40, 10);
-        REAL cx = 40, cy = y + 10;
-        if (done) {
-            SolidBrush gb(C_GREEN); FE(g, &gb, cx - 9, cy - 9, 18, 18);
-            Pen ck(C_BG, 2); ck.SetStartCap(LineCapRound); ck.SetEndCap(LineCapRound);
-            PointF pts[] = { {cx - 4, cy}, {cx - 1, cy + 3}, {cx + 4, cy - 3} };
-            g.DrawLines(&ck, pts, 3);
-        } else if (cur) {
-            Pen rp(C_BRASS, 2); DE(g, &rp, cx - 8, cy - 8, 16, 16);
-            SolidBrush db(C_BRASS); FE(g, &db, cx - 3.5f, cy - 3.5f, 7, 7);
-        } else {
-            Pen rp(C_DIM, 2); DE(g, &rp, cx - 8, cy - 8, 16, 16);
-        }
-        Text(g, steps[i], 60, y, 160, 22, 14, cur ? FontStyleBold : FontStyleRegular, cur ? C_TEXT : C_MUTED);
+        if (i == sel) FillRound(g, C_CHIP, 16, y - 10, SIDE - 32, 40, 10);
+        SolidBrush db(i == sel ? C_BRASS : C_DIM); FE(g, &db, 36, y + 6, 8, 8);
+        Text(g, nav[i], 60, y, 160, 22, 14, i == sel ? FontStyleBold : FontStyleRegular, i == sel ? C_TEXT : C_MUTED);
     }
-    if (!g_app) Text(g, L"Your Windows password is encrypted on this PC. It never leaves it.", 24, H - 84, SIDE - 44, 60, 12, FontStyleRegular, C_FAINT);
+    Text(g, std::wstring(L"Version ") + KL_VERSION, 24, H - 44, SIDE - 44, 20, 12, FontStyleRegular, C_FAINT);
 
-    auto header = [&](int n, const wchar_t* title, const wchar_t* body) {
-        std::wstring tag = !g_app ? L"STEP " + std::to_wstring(n) + L" OF 4" : n == 3 ? L"ADD IPHONE" : n == 2 ? L"WINDOWS ACCOUNT" : L"KEYLINK";
+    auto header = [&](const wchar_t* tag, const wchar_t* title, const wchar_t* body) {
         Text(g, tag, CX, 40, CW, 18, 12, FontStyleBold, C_BRASS);
         Text(g, title, CX, 62, CW, 36, 26, FontStyleBold, C_TEXT);
         Text(g, body, CX, 104, CW, 48, 14, FontStyleRegular, C_MUTED);
     };
 
-    if (g_page == P_WELCOME) {
-        header(1, L"Unlock this PC with your iPhone",
-               L"A QR code appears on the Windows lock screen. Scan it with the iPhone camera and confirm with Face ID. No app to install on the iPhone.");
-        // looping lock animation: closed -> opens -> closes
-        REAL cyc = fmodf(t, 3.2f);
-        REAL open = cyc < 1.2f ? 0 : cyc < 1.8f ? Ease((cyc - 1.2f) / 0.6f) : cyc < 2.6f ? 1 : 1 - Ease((cyc - 2.6f) / 0.6f);
-        Color body = open > 0.5f ? C_GREEN : C_TEXT;
-        Padlock(g, CX + 70, 250, 1.6f, open, body, cyc < 1.2f ? fmodf(t * 360, 360) : -1, C_BRASS);
-        const wchar_t* pts[] = { L"Works on Wi-Fi or mobile data",
-                                 L"Face ID passkey, verified on this PC",
-                                 L"Password sign-in always available" };
-        for (int i = 0; i < 3; i++) {
-            REAL y = 206 + i * 30.0f;
-            SolidBrush db(C_BRASS); FE(g, &db, CX + 170, y + 7, 6, 6);
-            Text(g, pts[i], CX + 186, y, CW - 186, 22, 14, FontStyleRegular, Color(255, 0xC9, 0xD0, 0xD8));
-        }
-    } else if (g_page == P_ACCOUNT) {
-        header(2, L"Your Windows account",
+    if (g_page == P_ACCOUNT) {
+        bool first = g_cfg.user.empty();
+        header(first ? L"STEP 1 OF 2" : L"WINDOWS ACCOUNT", L"Your Windows account",
                L"After Face ID, KeyLink signs you in with this account. Use your Windows password, not the PIN.");
         Text(g, L"Username", CX, 168, CW, 18, 13, FontStyleBold, C_MUTED);
         bool fu = GetFocus() == g_user, fp = GetFocus() == g_pass;
@@ -398,30 +487,34 @@ static void Paint(HDC hdc) {
         StrokeRound(g, fp ? C_BRASS : C_LINE, CX, 272, CW, 44, 10, fp ? 1.6f : 1);
         if (!g_err.empty()) Text(g, g_err, CX, 328, CW, 40, 13, FontStyleRegular, C_RED);
     } else if (g_page == P_PAIR) {
-        header(3, L"Pair your iPhone",
-               L"Scan with the iPhone camera, open the link and tap “Create passkey”. Face ID saves a key that only this PC trusts.");
+        header(g_fidoKeys == 0 && ReadCfgDword(L"KeyFormat") != 2 ? L"STEP 2 OF 2" : L"ADD IPHONE", L"Pair your iPhone",
+               L"Scan the code with the iPhone camera. Tap “Save a passkey” and confirm with Face ID. Keep Bluetooth on.");
         REAL qx = CX, qy = 166, qs = 200;
         FillRound(g, Color(255, 255, 255, 255), qx, qy, qs, qs, 14);
-        if (g_qr.size > 0) {
-            int total = g_qr.size + 2;
-            REAL m = (qs - 16) / total;
-            SolidBrush dark(C_BG);
-            for (int y = 0; y < g_qr.size; y++)
-                for (int x = 0; x < g_qr.size; x++)
-                    if (g_qr.get(x, y)) FR(g, &dark, qx + 8 + (x + 1) * m, qy + 8 + (y + 1) * m, m + 0.4f, m + 0.4f);
+        std::wstring status;
+        {
+            std::lock_guard<std::mutex> l(g_mu);
+            status = g_status;
+            if (g_qr.size > 0) {
+                int total = g_qr.size + 2;
+                REAL m = (qs - 16) / total;
+                SolidBrush dark(C_BG);
+                for (int y = 0; y < g_qr.size; y++)
+                    for (int x = 0; x < g_qr.size; x++)
+                        if (g_qr.get(x, y)) FR(g, &dark, qx + 8 + (x + 1) * m, qy + 8 + (y + 1) * m, m + 0.4f, m + 0.4f);
+            }
         }
-        // scan line sweeping the QR
         REAL sweep = (sinf(t * 2.6f) + 1) / 2;
         Pen sl(Color(200, 0xD9, 0xA4, 0x41), 2);
         DL(g, &sl, qx + 12, qy + 14 + sweep * (qs - 28), qx + qs - 12, qy + 14 + sweep * (qs - 28));
 
-        const wchar_t* st[] = { L"Open Camera on your iPhone", L"Tap the KeyLink link", L"Create passkey with Face ID" };
+        const wchar_t* st[] = { L"Open Camera on your iPhone", L"Tap “Save a passkey”", L"Confirm with Face ID" };
         REAL sx = CX + qs + 32;
         for (int i = 0; i < 3; i++) {
             REAL y = 176 + i * 40.0f;
             SolidBrush cb(C_CHIP); FE(g, &cb, sx, y, 26, 26);
             Text(g, std::to_wstring(i + 1), sx, y + 4, 26, 20, 13, FontStyleBold, C_TEXT, StringAlignmentCenter);
-            Text(g, st[i], sx + 38, y + 3, CW - qs - 70, 22, 14, FontStyleRegular, Color(255, 0xC9, 0xD0, 0xD8));
+            Text(g, st[i], sx + 38, y + 3, CW - qs - 70, 22, 14, FontStyleRegular, C_SOFT);
         }
         for (int i = 0; i < 3; i++) {
             REAL ph = sinf(t * 5 - i * 0.7f);
@@ -429,26 +522,14 @@ static void Paint(HDC hdc) {
             SolidBrush d(Color(a, 0xD9, 0xA4, 0x41));
             FE(g, &d, sx + i * 11.0f, 310 - std::max(0.0f, ph) * 4, 6, 6);
         }
-        Text(g, g_status, sx + 40, 302, CW - qs - 70, 40, 13, FontStyleRegular, C_MUTED);
-    } else if (g_page == P_DONE) {
-        REAL dt = (GetTickCount() - g_doneT0) / 1000.0f;
-        REAL open = Ease((dt - 0.5f) / 0.7f);
-        Padlock(g, CX + CW / 2, 150, 1.8f, open, open > 0.5f ? C_GREEN : C_TEXT, dt < 0.5f ? fmodf(t * 400, 360) : 0, dt < 0.5f ? C_BRASS : C_GREEN);
-        Text(g, L"KeyLink is ready", CX, 224, CW, 36, 26, FontStyleBold, C_TEXT, StringAlignmentCenter);
-        Text(g, g_needReboot ? L"Restart your PC once to finish the update. Then press Win + L, choose KeyLink on the lock screen and scan the QR code with your iPhone."
-                             : L"Press Win + L to lock this PC. Choose KeyLink on the lock screen, scan the QR code with your iPhone and confirm with Face ID.",
-             CX + 20, 268, CW - 40, 60, 14, FontStyleRegular, C_MUTED, StringAlignmentCenter);
-        Text(g, L"KeyLink is on your desktop and in the Start menu.", CX, 340, CW, 20, 12, FontStyleRegular, C_FAINT, StringAlignmentCenter);
+        Text(g, status, sx + 40, 302, CW - qs - 70, 60, 13, FontStyleRegular, C_MUTED);
     } else if (g_page == P_APP) {
-        header(1, L"Your PC unlocks with iPhone", L"Lock the PC, scan the QR code on the lock screen with your iPhone camera and confirm with Face ID.");
+        header(L"KEYLINK", L"Your PC unlocks with iPhone", L"Lock the PC, scan the QR code on the lock screen with your iPhone camera and confirm with Face ID.");
         FillRound(g, C_SURF, CX, 168, CW, 190, 16);
         StrokeRound(g, C_LINE, CX, 168, CW, 190, 16);
-        // gentle looping lock animation inside the status card
-        REAL cyc = fmodf(t, 4.0f);
-        REAL open = cyc < 2.0f ? 0 : cyc < 2.6f ? Ease((cyc - 2.0f) / 0.6f) : cyc < 3.3f ? 1 : 1 - Ease((cyc - 3.3f) / 0.6f);
-        Padlock(g, CX + 76, 263, 1.5f, open, open > 0.5f ? C_GREEN : C_TEXT, cyc < 2.0f ? fmodf(t * 300, 360) : -1, C_BRASS);
-
-        bool active = g_cfg.keys.size() > 0 && !g_cfg.passwordBlob.empty();
+        REAL open = LoopOpen(t, 4.0f, 2.0f);
+        Padlock(g, CX + 76, 263, 1.5f, open, open > 0.5f ? C_GREEN : C_TEXT, open == 0 ? fmodf(t * 300, 360) : -1, C_BRASS);
+        bool active = g_fidoKeys > 0 && !g_cfg.passwordBlob.empty();
         REAL rx = CX + 160, ry = 192;
         auto row = [&](const std::wstring& k, const std::wstring& v, const Color& dot) {
             Text(g, k, rx, ry, 120, 20, 13, FontStyleRegular, C_FAINT);
@@ -457,11 +538,18 @@ static void Paint(HDC hdc) {
             ry += 38;
         };
         row(L"Lock screen", active ? L"Active" : L"Not set up", active ? C_GREEN : C_RED);
-        row(L"iPhones", std::to_wstring(g_cfg.keys.size()) + (g_cfg.keys.size() == 1 ? L" paired" : L" paired"), g_cfg.keys.empty() ? C_RED : C_GREEN);
+        row(L"iPhones", std::to_wstring(g_fidoKeys) + L" paired", g_fidoKeys ? C_GREEN : C_RED);
         row(L"Account", g_cfg.user.empty() ? L"—" : g_cfg.domain + L"\\" + g_cfg.user, C_DIM);
-        row(L"Relay", g_relayOk < 0 ? L"Checking…" : g_relayOk ? L"Online" : L"Offline", g_relayOk < 0 ? C_BRASS : g_relayOk ? C_GREEN : C_RED);
-        if (!g_err.empty()) Text(g, g_err, CX, 372, CW, 20, 13, FontStyleRegular, C_RED);
+        row(L"Bluetooth", g_bt < 0 ? L"Checking…" : g_bt ? L"On" : L"Off — turn it on", g_bt < 0 ? C_BRASS : g_bt ? C_GREEN : C_RED);
     }
+}
+
+static void Paint(HDC hdc) {
+    Graphics g(hdc);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+    REAL t = (GetTickCount() - g_t0) / 1000.0f;
+    if (g_app) PaintApp(g, t); else PaintInstaller(g, t);
 }
 
 static void DrawButton(DRAWITEMSTRUCT* d) {
@@ -469,50 +557,82 @@ static void DrawButton(DRAWITEMSTRUCT* d) {
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
     REAL w = (REAL)(d->rcItem.right - d->rcItem.left), h = (REAL)(d->rcItem.bottom - d->rcItem.top);
-    SolidBrush bg(d->CtlID == ID_UNINST ? C_SIDE : C_BG); FR(g, &bg, 0.0f, 0.0f, w, h);
-    bool pressed = (d->itemState & ODS_SELECTED) != 0;
+    bool pressed = (d->itemState & ODS_SELECTED) != 0, disabled = (d->itemState & ODS_DISABLED) != 0, hv = Hover(d->hwndItem) && !disabled;
     wchar_t label[64]; GetWindowTextW(d->hwndItem, label, 64);
+    Color parent = g_app ? (d->CtlID == ID_UNINST ? C_SIDE : C_BG) : (d->CtlID == ID_BROWSE ? L_BG : L_BAR);
+    SolidBrush bg(parent); FR(g, &bg, 0.0f, 0.0f, w, h);
+    REAL r = g_app ? 10.0f : 6.0f;
     if (d->CtlID == ID_NEXT) {
-        Color c = pressed ? Color(255, 0xC2, 0x8E, 0x2E) : Hover(d->hwndItem) ? Color(255, 0xE6, 0xB4, 0x55) : C_BRASS;
-        FillRound(g, c, 0, 0, w - 1, h - 1, 10);
+        Color c = disabled ? Color(255, 0xE5, 0xD3, 0xAE) : pressed ? Color(255, 0xC2, 0x8E, 0x2E) : hv ? Color(255, 0xE6, 0xB4, 0x55) : C_BRASS;
+        FillRound(g, c, 0, 0, w - 1, h - 1, r);
         Text(g, label, 0, (h - 22) / 2, w, 22, 14, FontStyleBold, Color(255, 0x16, 0x13, 0x0B), StringAlignmentCenter);
-    } else {
-        bool hv = Hover(d->hwndItem);
-        if (pressed || hv) FillRound(g, C_CHIP, 0, 0, w - 1, h - 1, 10);
-        StrokeRound(g, hv ? C_BRASS : Color(255, 0x33, 0x40, 0x4D), 0.5f, 0.5f, w - 2, h - 2, 10);
+    } else if (g_app) {
+        if (pressed || hv) FillRound(g, C_CHIP, 0, 0, w - 1, h - 1, r);
+        StrokeRound(g, hv ? C_BRASS : Color(255, 0x33, 0x40, 0x4D), 0.5f, 0.5f, w - 2, h - 2, r);
         Text(g, label, 0, (h - 22) / 2, w, 22, 14, FontStyleBold, C_TEXT, StringAlignmentCenter);
+    } else {
+        FillRound(g, pressed ? L_LINE : L_BG, 0.5f, 0.5f, w - 2, h - 2, r);
+        StrokeRound(g, hv ? C_BRASS : L_BORDER, 0.5f, 0.5f, w - 2, h - 2, r);
+        Text(g, label, 0, (h - 22) / 2, w, 22, 14, FontStyleRegular, disabled ? L_BORDER : L_TEXT, StringAlignmentCenter);
     }
 }
 
 // ---------------------------------------------------------------- page logic
+static void Show(HWND h, bool v) { ShowWindow(h, v ? SW_SHOW : SW_HIDE); }
+
 static void ShowPage(Page p) {
     g_page = p;
     g_err.clear();
-    bool acc = p == P_ACCOUNT;
-    ShowWindow(g_user, acc ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_pass, acc ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_nopass, acc ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_back, (p == P_ACCOUNT || p == P_PAIR) ? SW_SHOW : SW_HIDE);
-    bool app = p == P_APP;
-    ShowWindow(g_add, app ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_acct, app ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_uninst, app ? SW_SHOW : SW_HIDE);
-    const wchar_t* next = p == P_WELCOME ? L"Install" : p == P_ACCOUNT ? (g_app ? L"Save" : L"Next")
-                        : p == P_PAIR ? L"Skip" : p == P_APP ? L"Lock PC now" : L"Open KeyLink";
+    g_pageT0 = GetTickCount();
+    bool inst = !g_app;
+    Show(g_back, (inst && p == I_LOCATION) || (g_app && (p == P_PAIR || p == P_ACCOUNT) && !g_cfg.user.empty()));
+    Show(g_cancel, inst && p != I_DONE);
+    Show(g_browse, p == I_LOCATION);
+    Show(g_path, p == I_LOCATION);
+    Show(g_launch, p == I_DONE);
+    Show(g_user, p == P_ACCOUNT);
+    Show(g_pass, p == P_ACCOUNT);
+    Show(g_nopass, p == P_ACCOUNT);
+    Show(g_add, p == P_APP);
+    Show(g_acct, p == P_APP);
+    Show(g_uninst, p == P_APP);
+    const wchar_t* next = p == I_WELCOME ? L"Next" : p == I_LOCATION ? L"Install" : p == I_PROGRESS ? L"Next" : p == I_DONE ? L"Finish"
+                        : p == P_ACCOUNT ? L"Save" : p == P_PAIR ? L"Done" : L"Lock PC now";
     SetWindowTextW(g_next, next);
-    ShowWindow(g_next, (p == P_PAIR && (g_app || !g_hasKeys)) ? SW_HIDE : SW_SHOW);
-    if (acc) SetFocus(g_pass);
-    if (p == P_DONE) g_doneT0 = GetTickCount();
+    Show(g_next, p != P_PAIR);
+    EnableWindow(g_next, p != I_PROGRESS);
+    EnableWindow(g_cancel, p != I_PROGRESS);
+    if (p == P_ACCOUNT) SetFocus(g_pass);
     InvalidateRect(g_wnd, nullptr, FALSE);
+    InvalidateRect(g_next, nullptr, FALSE);
 }
 
-static void FinishInstall() {
-    std::wstring err;
-    if (!DoInstall(err)) { MessageBoxW(g_wnd, err.c_str(), L"KeyLink", MB_ICONERROR); return; }
-    ShowPage(P_DONE);
+static void BrowseFolder() {
+    IFileOpenDialog* dlg = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return;
+    DWORD opts = 0;
+    dlg->GetOptions(&opts);
+    dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+    dlg->SetTitle(L"Choose where to install KeyLink");
+    if (SUCCEEDED(dlg->Show(g_wnd))) {
+        IShellItem* it = nullptr;
+        if (SUCCEEDED(dlg->GetResult(&it))) {
+            PWSTR p = nullptr;
+            if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &p))) {
+                std::wstring s = p;
+                CoTaskMemFree(p);
+                if (!s.empty() && s.back() == L'\\') s.pop_back();
+                if (s.size() < 8 || _wcsicmp(s.substr(s.size() - 8).c_str(), L"\\KeyLink") != 0) s += L"\\KeyLink";
+                g_installDir = s;
+                SetWindowTextW(g_path, s.c_str());
+            }
+            it->Release();
+        }
+    }
+    dlg->Release();
 }
 
-static void AccountNext(bool noPassword) {
+static void AccountSave(bool noPassword) {
     wchar_t ub[512] = {}, pb[512] = {};
     GetWindowTextW(g_user, ub, 512);
     if (!noPassword) GetWindowTextW(g_pass, pb, 512);
@@ -532,35 +652,33 @@ static void AccountNext(bool noPassword) {
         InvalidateRect(g_wnd, nullptr, FALSE);
         return;
     }
-
     SetCursor(LoadCursor(nullptr, IDC_WAIT));
     HANDLE tok = nullptr;
     if (LogonUserW(user.c_str(), domain.c_str(), pass.c_str(), LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, &tok)) {
         CloseHandle(tok);
     } else if (!(pass.empty() && GetLastError() == ERROR_ACCOUNT_RESTRICTION)) {
-        // ERROR_ACCOUNT_RESTRICTION with an empty password = blank-password account (allowed at the lock screen)
         if (!pass.empty()) SecureZeroMemory(&pass[0], pass.size() * sizeof(wchar_t));
-        g_err = noPassword ? L"This account has a password. Enter it above and press Next."
+        g_err = noPassword ? L"This account has a password. Enter it above and press Save."
                            : L"That username or password is not correct. Use your Windows password, not the PIN.";
         InvalidateRect(g_wnd, nullptr, FALSE);
         return;
     }
     Bytes plain((const uint8_t*)pass.data(), (const uint8_t*)pass.data() + pass.size() * sizeof(wchar_t)), blob;
     if (!pass.empty()) SecureZeroMemory(&pass[0], pass.size() * sizeof(wchar_t));
-    if (plain.empty()) plain.assign(2, 0); // blank password: store a single NUL (DPAPI needs data)
+    if (plain.empty()) plain.assign(2, 0); // blank password: a single NUL (DPAPI needs data)
     bool ok = DpapiProtect(plain, blob);
     SecureZeroMemory(plain.data(), plain.size());
     HKEY k = ok ? OpenCfgWrite() : nullptr;
-    if (!k) { g_err = L"Could not save the account. Run setup as administrator."; InvalidateRect(g_wnd, nullptr, FALSE); return; }
-    SetStr(k, L"RelayUrl", g_relay);
+    if (!k) { g_err = L"Could not save the account."; InvalidateRect(g_wnd, nullptr, FALSE); return; }
     SetStr(k, L"User", user);
     SetStr(k, L"Domain", domain);
     RegSetValueExW(k, L"Password", 0, REG_BINARY, blob.data(), (DWORD)blob.size());
     RegCloseKey(k);
     SetWindowTextW(g_pass, L"");
-    if (g_app) { g_cfg = Config(); LoadConfig(g_cfg); ShowPage(P_APP); return; }
-    StartPairing();
-    ShowPage(P_PAIR);
+    AppLog(L"account saved for " + domain + L"\\" + user);
+    ReloadConfig();
+    if (g_fidoKeys == 0) { StartPairing(); ShowPage(P_PAIR); }
+    else ShowPage(P_APP);
 }
 
 // ---------------------------------------------------------------- window
@@ -571,52 +689,86 @@ static LRESULT CALLBACK BtnProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         TRACKMOUSEEVENT t{ sizeof(t), TME_LEAVE, h, 0 }; TrackMouseEvent(&t);
     } else if (m == WM_MOUSELEAVE) {
         SetWindowLongPtrW(h, GWLP_USERDATA, 0); InvalidateRect(h, nullptr, FALSE);
-    } else if (m == WM_SETCURSOR) {
+    } else if (m == WM_SETCURSOR && IsWindowEnabled(h)) {
         SetCursor(LoadCursor(nullptr, IDC_HAND)); return TRUE;
     }
     return CallWindowProcW(g_btnProc, h, m, w, l);
+}
+static HWND MakeButton(HWND parent, const wchar_t* text, int id, int x, int y, int w, int h) {
+    HWND b = CreateWindowW(L"BUTTON", text, WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, x, y, w, h, parent, (HMENU)(INT_PTR)id, nullptr, nullptr);
+    WNDPROC old = (WNDPROC)SetWindowLongPtrW(b, GWLP_WNDPROC, (LONG_PTR)BtnProc);
+    if (!g_btnProc) g_btnProc = old;
+    return b;
 }
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_CREATE: {
         g_wnd = h;
-        g_editFont = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        g_font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
         g_fieldBrush = CreateSolidBrush(Ref(C_SURF));
-        g_next = CreateWindowW(L"BUTTON", L"Install", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, W - 44 - 140, H - 68, 140, 44, h, (HMENU)ID_NEXT, nullptr, nullptr);
-        g_back = CreateWindowW(L"BUTTON", L"Back", WS_CHILD | BS_OWNERDRAW, W - 44 - 140 - 12 - 110, H - 68, 110, 44, h, (HMENU)ID_BACK, nullptr, nullptr);
-        g_btnProc = (WNDPROC)SetWindowLongPtrW(g_next, GWLP_WNDPROC, (LONG_PTR)BtnProc);
-        SetWindowLongPtrW(g_back, GWLP_WNDPROC, (LONG_PTR)BtnProc);
-        g_nopass = CreateWindowW(L"BUTTON", L"No password", WS_CHILD | BS_OWNERDRAW, CX, H - 68, 150, 44, h, (HMENU)ID_NOPASS, nullptr, nullptr);
-        SetWindowLongPtrW(g_nopass, GWLP_WNDPROC, (LONG_PTR)BtnProc);
-        g_add = CreateWindowW(L"BUTTON", L"Add iPhone", WS_CHILD | BS_OWNERDRAW, CX, H - 68, 130, 44, h, (HMENU)ID_ADD, nullptr, nullptr);
-        g_acct = CreateWindowW(L"BUTTON", L"Account", WS_CHILD | BS_OWNERDRAW, CX + 142, H - 68, 110, 44, h, (HMENU)ID_ACCT, nullptr, nullptr);
-        g_uninst = CreateWindowW(L"BUTTON", L"Uninstall", WS_CHILD | BS_OWNERDRAW, 24, H - 112, SIDE - 48, 40, h, (HMENU)ID_UNINST, nullptr, nullptr);
-        for (HWND b : { g_add, g_acct, g_uninst }) SetWindowLongPtrW(b, GWLP_WNDPROC, (LONG_PTR)BtnProc);
+        g_whiteBrush = CreateSolidBrush(RGB(255, 255, 255));
+        int by = H - (g_app ? 68 : 50), bh = g_app ? 44 : 34;
+        if (g_app) {
+            g_next = MakeButton(h, L"", ID_NEXT, W - 44 - 150, by, 150, bh);
+            g_back = MakeButton(h, L"Back", ID_BACK, W - 44 - 150 - 12 - 110, by, 110, bh);
+        } else {
+            g_cancel = MakeButton(h, L"Cancel", ID_CANCEL, W - 24 - 96, by, 96, bh);
+            g_next = MakeButton(h, L"", ID_NEXT, W - 24 - 96 - 10 - 104, by, 104, bh);
+            g_back = MakeButton(h, L"Back", ID_BACK, W - 24 - 96 - 10 - 104 - 8 - 96, by, 96, bh);
+        }
+        if (!g_cancel) g_cancel = MakeButton(h, L"Cancel", ID_CANCEL, 0, 0, 1, 1);
+        g_browse = MakeButton(h, L"Browse…", ID_BROWSE, CX + CW - 110, 190, 110, 40);
+        g_path = CreateWindowW(L"EDIT", g_installDir.c_str(), WS_CHILD | ES_AUTOHSCROLL | ES_READONLY, CX + 12, 201, CW - 146, 22, h, (HMENU)ID_PATH, nullptr, nullptr);
+        g_launch = CreateWindowW(L"BUTTON", L"Launch KeyLink", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, CX, 196, 220, 26, h, (HMENU)ID_LAUNCH, nullptr, nullptr);
+        SendMessageW(g_launch, BM_SETCHECK, BST_CHECKED, 0);
+        g_nopass = MakeButton(h, L"No password", ID_NOPASS, CX, H - 68, 150, 44);
+        g_add = MakeButton(h, L"Add iPhone", ID_ADD, CX, H - 68, 130, 44);
+        g_acct = MakeButton(h, L"Account", ID_ACCT, CX + 142, H - 68, 110, 44);
+        g_uninst = MakeButton(h, L"Uninstall", ID_UNINST, 24, H - 112, SIDE - 48, 40);
         wchar_t sam[512]; ULONG sl = 512;
         std::wstring def = GetUserNameExW(NameSamCompatible, sam, &sl) ? sam : L"";
         g_user = CreateWindowW(L"EDIT", def.c_str(), WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, CX + 14, 201, CW - 28, 24, h, (HMENU)ID_USER, nullptr, nullptr);
         g_pass = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD, CX + 14, 283, CW - 28, 24, h, (HMENU)ID_PASS, nullptr, nullptr);
-        SendMessageW(g_user, WM_SETFONT, (WPARAM)g_editFont, TRUE);
-        SendMessageW(g_pass, WM_SETFONT, (WPARAM)g_editFont, TRUE);
+        for (HWND c : { g_path, g_launch, g_user, g_pass }) SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE);
+        SendMessageW(g_user, WM_SETFONT, (WPARAM)CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"), TRUE);
+        SendMessageW(g_pass, WM_SETFONT, (WPARAM)CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"), TRUE);
         SendMessageW(g_pass, EM_SETPASSWORDCHAR, L'\x25CF', 0);
         SetTimer(h, 1, 33, nullptr);
         if (g_app) {
-            ShowPage(P_APP);
-            CloseHandle(CreateThread(nullptr, 0, RelayCheckThread, nullptr, 0, nullptr));
+            CloseHandle(CreateThread(nullptr, 0, BtThread, nullptr, 0, nullptr));
+            if (g_cfg.user.empty()) ShowPage(P_ACCOUNT);
+            else if (g_fidoKeys == 0) { StartPairing(); ShowPage(P_PAIR); }
+            else ShowPage(P_APP);
         } else {
-            ShowPage(P_WELCOME);
+            ShowPage(I_WELCOME);
         }
         return 0;
     }
-    case WM_RELAY:
-        g_relayOk = (int)w;
+    case WM_TIMER:
+        if (g_page == I_PROGRESS) {
+            // advance the progress bar; run each real install step when the bar reaches it
+            float target = std::min(1.0f, (GetTickCount() - g_pageT0) / 2600.0f);
+            int stepDue = std::min(4, (int)(target * 4.0f + 0.25f));
+            while (g_installStep < stepDue && g_installStep < 4) {
+                if (!InstallStep(g_installStep)) {
+                    AppLog(L"install failed: " + g_err);
+                    std::wstring e = g_err;
+                    ShowPage(I_LOCATION);
+                    g_err = e;
+                    return 0;
+                }
+                g_installStep++;
+            }
+            g_progress = target;
+            if (target >= 1 && g_installStep >= 4) { g_installOk = true; ShowPage(I_DONE); }
+        }
+        {
+            RECT r{ g_app ? SIDE + 1 : 0, 0, W, H - (g_app ? 80 : BAR) };
+            InvalidateRect(h, &r, FALSE);
+        }
         return 0;
-    case WM_TIMER: {
-        RECT r{ SIDE + 1, 0, W, H - 80 };
-        InvalidateRect(h, &r, FALSE);
-        return 0;
-    }
+    case WM_BT: g_bt = (int)w; return 0;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: {
         PAINTSTRUCT ps;
@@ -636,38 +788,53 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         SetBkColor(dc, Ref(C_SURF));
         return (LRESULT)g_fieldBrush;
     }
+    case WM_CTLCOLORSTATIC: { // read-only path box and the checkbox on the white installer pages
+        HDC dc = (HDC)w;
+        SetTextColor(dc, Ref(L_TEXT));
+        SetBkColor(dc, RGB(255, 255, 255));
+        return (LRESULT)g_whiteBrush;
+    }
     case WM_DRAWITEM: DrawButton((DRAWITEMSTRUCT*)l); return TRUE;
     case WM_COMMAND:
         if (HIWORD(w) == EN_SETFOCUS || HIWORD(w) == EN_KILLFOCUS) { InvalidateRect(h, nullptr, FALSE); return 0; }
-        if (LOWORD(w) == ID_NEXT) {
-            if (g_page == P_WELCOME) ShowPage(P_ACCOUNT);
-            else if (g_page == P_ACCOUNT) AccountNext(false);
-            else if (g_page == P_PAIR) { StopPairing(); FinishInstall(); }
-            else if (g_page == P_APP) LockWorkStation();
-            else { // P_DONE: open the installed desktop app
-                ShellExecuteW(nullptr, L"open", (InstallDir() + L"\\KeyLink.exe").c_str(), L"/app", nullptr, SW_SHOWNORMAL);
+        switch (LOWORD(w)) {
+        case ID_NEXT:
+            if (g_page == I_WELCOME) ShowPage(I_LOCATION);
+            else if (g_page == I_LOCATION) { g_installStep = 0; g_progress = 0; ShowPage(I_PROGRESS); }
+            else if (g_page == I_DONE) {
+                if (SendMessageW(g_launch, BM_GETCHECK, 0, 0) == BST_CHECKED)
+                    ShellExecuteW(nullptr, L"open", (g_installDir + L"\\KeyLink.exe").c_str(), L"/app", nullptr, SW_SHOWNORMAL);
                 DestroyWindow(h);
             }
-        } else if (LOWORD(w) == ID_NOPASS) {
-            AccountNext(true);
-        } else if (LOWORD(w) == ID_ADD) {
-            StartPairing(); ShowPage(P_PAIR);
-        } else if (LOWORD(w) == ID_ACCT) {
-            ShowPage(P_ACCOUNT);
-        } else if (LOWORD(w) == ID_UNINST) {
-            if (Uninstall(h)) DestroyWindow(h);
-        } else if (LOWORD(w) == ID_BACK) {
-            if (g_page == P_PAIR) { StopPairing(); ShowPage(g_app ? P_APP : P_ACCOUNT); }
-            else if (g_page == P_ACCOUNT) ShowPage(g_app ? P_APP : P_WELCOME);
+            else if (g_page == P_ACCOUNT) AccountSave(false);
+            else if (g_page == P_APP) LockWorkStation();
+            break;
+        case ID_BACK:
+            if (g_page == I_LOCATION) ShowPage(I_WELCOME);
+            else if (g_page == P_PAIR) { StopPairing(); ShowPage(P_APP); }
+            else if (g_page == P_ACCOUNT) ShowPage(P_APP);
+            break;
+        case ID_CANCEL:
+            if (MessageBoxW(h, L"Are you sure you want to quit KeyLink Setup?", L"KeyLink Setup", MB_YESNO | MB_ICONQUESTION) == IDYES) DestroyWindow(h);
+            break;
+        case ID_BROWSE: BrowseFolder(); break;
+        case ID_NOPASS: AccountSave(true); break;
+        case ID_ADD: StartPairing(); ShowPage(P_PAIR); break;
+        case ID_ACCT: ShowPage(P_ACCOUNT); break;
+        case ID_UNINST: StopPairing(); if (Uninstall(h)) DestroyWindow(h); break;
         }
         return 0;
     case WM_PAIRED:
-        if (w && g_app) { StopPairing(); g_cfg = Config(); LoadConfig(g_cfg); ShowPage(P_APP); }
-        else if (w) { g_hasKeys = true; FinishInstall(); }
-        else { g_status = L"The iPhone sent invalid data. Scan again."; StopPairing(); StartPairing(); }
+        StopPairing();
+        ReloadConfig();
+        if (!w) MessageBoxW(h, L"The passkey was created but could not be saved on this PC.", L"KeyLink", MB_ICONERROR);
+        ShowPage(P_APP);
         return 0;
-    case WM_NETERR:
-        g_status = L"Can't reach the KeyLink relay. Check the internet connection…";
+    case WM_CLOSE:
+        if (g_page == I_PROGRESS) return 0;
+        if (!g_app && g_page != I_DONE &&
+            MessageBoxW(h, L"Are you sure you want to quit KeyLink Setup?", L"KeyLink Setup", MB_YESNO | MB_ICONQUESTION) != IDYES) return 0;
+        DestroyWindow(h);
         return 0;
     case WM_DESTROY:
         StopPairing();
@@ -680,20 +847,18 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     for (int i = 1; i < argc; i++) {
         std::wstring a = argv[i];
         if (a == L"uninstall" || a == L"/uninstall") return Uninstall() ? 0 : 1;
         if (a == L"/app") g_app = true;
-        if (a.rfind(L"/relay=", 0) == 0) g_relay = a.substr(7);
     }
-    while (!g_relay.empty() && g_relay.back() == L'/') g_relay.pop_back();
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    // KeyLink.exe started without arguments from its install folder = the app
+    std::wstring self = SelfPath();
+    if (!g_app && self.size() > 12 && _wcsicmp(self.substr(self.size() - 12).c_str(), L"\\KeyLink.exe") == 0) g_app = true;
 
-    Config existing;
-    if (LoadConfig(existing)) {
-        g_hasKeys = !existing.keys.empty() && existing.relayUrl == g_relay;
-        if (g_app) { g_cfg = existing; if (!existing.relayUrl.empty()) g_relay = existing.relayUrl; }
-    }
+    g_installDir = InstalledDir();
+    if (g_app) ReloadConfig();
 
     SetProcessDPIAware();
     GdiplusStartupInput gsi;
@@ -706,18 +871,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     wc.hInstance = inst;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hIcon = LoadIcon(inst, MAKEINTRESOURCE(100));
-    wc.lpszClassName = L"KeyLinkSetup";
+    wc.lpszClassName = L"KeyLinkWnd";
     RegisterClassW(&wc);
 
     RECT r{ 0, 0, W, H };
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     AdjustWindowRect(&r, style, FALSE);
     int ww = r.right - r.left, wh = r.bottom - r.top;
-    HWND h = CreateWindowW(L"KeyLinkSetup", g_app ? L"KeyLink" : L"KeyLink Setup", style,
+    HWND h = CreateWindowW(L"KeyLinkWnd", g_app ? L"KeyLink" : L"KeyLink Setup", style,
                            (GetSystemMetrics(SM_CXSCREEN) - ww) / 2, (GetSystemMetrics(SM_CYSCREEN) - wh) / 2, ww, wh,
                            nullptr, nullptr, inst, nullptr);
-    BOOL dark = TRUE;
-    DwmSetWindowAttribute(h, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
+    if (g_app) { BOOL dark = TRUE; DwmSetWindowAttribute(h, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark)); }
     ShowWindow(h, show);
 
     MSG msg;
