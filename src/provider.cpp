@@ -6,6 +6,7 @@
 #include "common.h"
 #include "qrcode.h"
 #include "hybrid.h"
+#include "config.h"
 #include <credentialprovider.h>
 #include <ntsecapi.h>
 #include <security.h>
@@ -25,7 +26,7 @@ static const CLSID CLSID_QRUnlock = { 0x7a3e9c51, 0x4b2d, 0x4f8a, { 0x9c, 0x6e, 
 static std::atomic<long> g_dllRefs{ 0 };
 static HINSTANCE g_hinst = nullptr;
 
-enum FieldId { FI_QR = 0, FI_TITLE, FI_STATUS, FI_COUNT };
+enum FieldId { FI_QR = 0, FI_TITLE, FI_STATUS, FI_LINK, FI_COUNT };
 
 // CPFG_CREDENTIAL_PROVIDER_LOGO / _LABEL: icon + name shown under "Sign-in options"
 static const GUID KL_CPFG_LOGO = { 0x2d837775, 0xf6cd, 0x464e, { 0xa7, 0x45, 0x48, 0x2f, 0xd0, 0xb4, 0x74, 0x93 } };
@@ -35,6 +36,7 @@ static const CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR s_fields[FI_COUNT] = {
     { FI_QR, CPFT_TILE_IMAGE, (LPWSTR)L"KeyLink", KL_CPFG_LOGO },
     { FI_TITLE, CPFT_LARGE_TEXT, (LPWSTR)L"KeyLink", KL_CPFG_LABEL },
     { FI_STATUS, CPFT_SMALL_TEXT, (LPWSTR)L"Status", GUID_NULL },
+    { FI_LINK, CPFT_COMMAND_LINK, (LPWSTR)L"Use a link instead", GUID_NULL },
 };
 
 // Diagnostic log: C:\ProgramData\KeyLink\keylink.log (kept under 256 KB)
@@ -155,6 +157,16 @@ public:
         if (_events) _events->SetFieldString(this, FI_STATUS, _status.c_str());
         LeaveCriticalSection(&_cs);
     }
+    void SetLink(const std::wstring& text) {
+        EnterCriticalSection(&_cs);
+        bool changed = text != _link;
+        _link = text;
+        if (_events && changed) {
+            _events->SetFieldString(this, FI_LINK, _link.c_str());
+            _events->SetFieldState(this, FI_LINK, _link.empty() ? CPFS_HIDDEN : CPFS_DISPLAY_IN_SELECTED_TILE);
+        }
+        LeaveCriticalSection(&_cs);
+    }
     void SetQr(HBITMAP bmp) {
         EnterCriticalSection(&_cs);
         if (_bmp) DeleteObject(_bmp);
@@ -192,15 +204,22 @@ public:
     IFACEMETHODIMP SetDeselected() override { return S_OK; }
     IFACEMETHODIMP GetFieldState(DWORD id, CREDENTIAL_PROVIDER_FIELD_STATE* s, CREDENTIAL_PROVIDER_FIELD_INTERACTIVE_STATE* is) override {
         if (id >= FI_COUNT) return E_INVALIDARG;
+        if (id == FI_LINK) {
+            EnterCriticalSection(&_cs);
+            *s = _link.empty() ? CPFS_HIDDEN : CPFS_DISPLAY_IN_SELECTED_TILE;
+            LeaveCriticalSection(&_cs);
+            *is = CPFIS_NONE;
+            return S_OK;
+        }
         *s = (id == FI_STATUS) ? CPFS_DISPLAY_IN_SELECTED_TILE : CPFS_DISPLAY_IN_BOTH;
         *is = CPFIS_NONE;
         return S_OK;
     }
     IFACEMETHODIMP GetStringValue(DWORD id, LPWSTR* ppsz) override {
         if (id == FI_TITLE) return SHStrDupW(L"KeyLink", ppsz);
-        if (id == FI_STATUS) {
+        if (id == FI_STATUS || id == FI_LINK) {
             EnterCriticalSection(&_cs);
-            HRESULT hr = SHStrDupW(_status.c_str(), ppsz);
+            HRESULT hr = SHStrDupW(id == FI_STATUS ? _status.c_str() : _link.c_str(), ppsz);
             LeaveCriticalSection(&_cs);
             return hr;
         }
@@ -223,7 +242,7 @@ public:
     IFACEMETHODIMP SetStringValue(DWORD, LPCWSTR) override { return E_NOTIMPL; }
     IFACEMETHODIMP SetCheckboxValue(DWORD, BOOL) override { return E_NOTIMPL; }
     IFACEMETHODIMP SetComboBoxSelectedValue(DWORD, DWORD) override { return E_NOTIMPL; }
-    IFACEMETHODIMP CommandLinkClicked(DWORD) override { return E_NOTIMPL; }
+    IFACEMETHODIMP CommandLinkClicked(DWORD id) override;
     IFACEMETHODIMP GetSerialization(CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE* pcpgsr,
                                     CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* pcpcs,
                                     LPWSTR* ppszOptionalStatusText, CREDENTIAL_PROVIDER_STATUS_ICON* pcpsiOptionalStatusIcon) override;
@@ -242,7 +261,7 @@ public:
 private:
     std::atomic<long> _ref{ 1 };
     CRITICAL_SECTION _cs;
-    std::wstring _status;
+    std::wstring _status, _link;
     HBITMAP _bmp = nullptr;
     ICredentialProviderCredentialEvents* _events = nullptr;
 };
@@ -272,8 +291,9 @@ public:
         if (cpus != CPUS_LOGON && cpus != CPUS_UNLOCK_WORKSTATION) return E_NOTIMPL;
         bool loaded = LoadConfig(_cfg);
         Log(L"SetUsageScenario cpus=" + std::to_wstring((int)cpus) + L" config=" + (loaded ? L"ok" : L"missing") +
-            L" keys=" + std::to_wstring(_cfg.keys.size()) + L" password=" + (_cfg.passwordBlob.empty() ? L"missing" : L"ok"));
-        if (!loaded || _cfg.keys.empty() || _cfg.passwordBlob.empty()) return E_NOTIMPL; // not set up: hide tile
+            L" keys=" + std::to_wstring(_cfg.keys.size()) + L" linkKeys=" + std::to_wstring(_cfg.remoteKeys.size()) +
+            L" password=" + (_cfg.passwordBlob.empty() ? L"missing" : L"ok"));
+        if (!loaded || (_cfg.keys.empty() && _cfg.remoteKeys.empty()) || _cfg.passwordBlob.empty()) return E_NOTIMPL; // not set up: hide tile
         _cpus = cpus;
         if (!_cred) { _cred = new (std::nothrow) Credential(); if (!_cred) return E_OUTOFMEMORY; }
         _cred->cpus = cpus;
@@ -321,6 +341,8 @@ public:
     }
 
     const Config& cfg() const { return _cfg; }
+    // "Use a link instead" / "Back to the Bluetooth code"
+    void ToggleMode() { _mode = _mode ? 0 : 1; _sessionStop = true; }
 
 private:
     void StartWorker() {
@@ -334,10 +356,11 @@ private:
     }
     void StopWorker() {
         _stop = true;
+        _sessionStop = true;
         // Thread holds its own reference on this object and on the DLL; it exits after the current poll.
         if (_thread) { CloseHandle(_thread); _thread = nullptr; }
     }
-    void Sleep2(DWORD ms) { for (DWORD t = 0; t < ms && !_stop; t += 200) Sleep(200); }
+    void Sleep2(DWORD ms) { for (DWORD t = 0; t < ms && !_stop && !_sessionStop; t += 200) Sleep(200); }
 
     static DWORD WINAPI ThreadProc(void* p) {
         auto* self = (Provider*)p;
@@ -348,15 +371,103 @@ private:
         FreeLibraryAndExitThread(mod, 0);
     }
 
+    void Approve() {
+        _cred->SetStatus(L"Face ID confirmed. Unlocking…");
+        approved = true;
+        EnterCriticalSection(&_cs);
+        if (_events) _events->CredentialsChanged(_ctx);
+        LeaveCriticalSection(&_cs);
+        for (int i = 0; i < 100 && approved && !_stop; i++) Sleep(200);
+    }
+
     void Run() {
         if (!_cred) return;
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        // Wi-Fi first (it is needed in both modes); Windows reconnects to saved networks by itself.
+        {
+            std::wstring note;
+            if (hyb::EnsureWifiOn(note)) Log(L"wifi: " + note);
+            else if (!note.empty()) Log(L"wifi: " + note);
+        }
         while (!_stop) {
             approved = false;
+            _sessionStop = false;
+            // Passkeys paired with KeyLink 1.0+ (KeyFormat 3) work for both Bluetooth and the owner link.
+            bool hasFido = !_cfg.keys.empty();
+            bool hasLink = _cfg.linkUnlock && ((_cfg.keyFormat >= 3 && hasFido) || !_cfg.remoteKeys.empty());
+            int mode = (_mode == 1 || !hasFido) ? 1 : 0;
+            bool autoLink = false;
+            if (mode == 0) {
+                // then Bluetooth: switch it on if it is off
+                std::wstring note;
+                bool bt = hyb::EnsureBluetoothOn(note);
+                if (!note.empty()) Log(L"bluetooth: " + note);
+                if (!bt) {
+                    if (hasLink) { mode = 1; autoLink = true; }
+                    else {
+                        _cred->SetLink(L"");
+                        _cred->SetStatus(L"Bluetooth is off and could not be switched on. Turn it on, or sign in with your password.");
+                        Sleep2(5000);
+                        continue;
+                    }
+                }
+            }
+            if (mode == 0) _cred->SetLink(hasLink ? L"Try another way: ask the owner to scan" : L"");
+            else _cred->SetLink(hasFido && !autoLink ? L"Back to the Bluetooth code" : L"");
+            if (mode == 0) RunFido(); else RunLink(autoLink);
+        }
+    }
+
+    std::vector<std::wstring> LinkKeys() const {
+        std::vector<std::wstring> k = _cfg.remoteKeys;
+        if (_cfg.keyFormat >= 3) k.insert(k.end(), _cfg.keys.begin(), _cfg.keys.end());
+        return k;
+    }
+
+    // Link / remote unlock: QR (or a photo of it) opens the KeyLink web page; the signed answer arrives via ntfy.sh.
+    void RunLink(bool bluetoothOff) {
+        std::string sid = B64UrlEncode(RandomBytes(16));
+        wchar_t cn[MAX_COMPUTERNAME_LENGTH + 1]; DWORD cl = MAX_COMPUTERNAME_LENGTH + 1;
+        GetComputerNameW(cn, &cl);
+        std::string url = ToUtf8(KL_WEB_BASE) + "r/#" + sid + "~" + ToUtf8(cn);
+        HBITMAP bmp = nullptr;
+        try { bmp = RenderQr(url); } catch (...) {}
+        _cred->SetQr(bmp);
+        const wchar_t* ready = bluetoothOff
+            ? L"Bluetooth is off. Scan this code with the owner's iPhone, or send them a photo of it."
+            : L"Send a photo of this code to the owner. They open it and confirm with Face ID.";
+        _cred->SetStatus(ready);
+        Log(L"link session started");
+        std::wstring topic = L"keylink-" + ToWide(sid);
+        long long since = (long long)time(nullptr) - 5;
+        ULONGLONG deadline = GetTickCount64() + 10 * 60 * 1000; // a photo sent by chat can take a while
+        std::vector<std::wstring> keys = LinkKeys();
+        bool wasOffline = false;
+        tls::NtfyWait(topic, since, deadline, &_sessionStop,
+            [&](const std::string& m) {
+                std::wstring why;
+                if (VerifyWebAssertion(keys, m, sid, KL_WEB_HOST, why)) {
+                    Log(L"link passkey verified, signing in");
+                    Approve();
+                    return true;
+                }
+                Log(L"link answer rejected: " + why);
+                _cred->SetStatus(L"That passkey is not allowed to unlock this PC.");
+                return false;
+            },
+            [&](bool offline) {
+                if (offline && !wasOffline) _cred->SetStatus(L"Waiting for the network… You can also sign in with your password.");
+                if (!offline && wasOffline) _cred->SetStatus(ready);
+                wasOffline = offline;
+            });
+    }
+
+    void RunFido() {
+        {
             _cred->SetStatus(L"Scan with your iPhone camera, then confirm with Face ID.");
             Bytes cdh = RandomBytes(32);
             hyb::Callbacks cb;
-            cb.stop = &_stop;
+            cb.stop = &_sessionStop;
             cb.showQr = [this](const std::string& qr) {
                 HBITMAP bmp = nullptr;
                 try { bmp = RenderQr(qr); } catch (...) {}
@@ -367,25 +478,20 @@ private:
             Bytes resp;
             std::wstring err;
             bool ok = hyb::Transact("ga", hyb::MakeGetAssertion(cdh), 180, cb, resp, err); // new QR every 3 minutes
-            if (_stop) break;
+            if (_stop || _sessionStop) return;
             if (!ok) {
-                if (err == L"timeout") continue;
+                if (err == L"timeout") return;
                 Log(L"hybrid failed: " + err);
                 _cred->SetStatus(err.find(L"Bluetooth") != std::wstring::npos
-                                     ? L"Turn on Bluetooth on this PC to unlock with iPhone. You can also sign in with your password."
+                                     ? L"Bluetooth is not available. Use a link instead, or sign in with your password."
                                      : L"Could not connect to the iPhone (" + err + L"). Showing a new code…");
                 Sleep2(4000);
-                continue;
+                return;
             }
             std::wstring why;
             if (hyb::VerifyGetAssertion(_cfg, resp, cdh, why)) {
                 Log(L"passkey verified, signing in");
-                _cred->SetStatus(L"Face ID confirmed. Unlocking…");
-                approved = true;
-                EnterCriticalSection(&_cs);
-                if (_events) _events->CredentialsChanged(_ctx);
-                LeaveCriticalSection(&_cs);
-                for (int i = 0; i < 100 && approved && !_stop; i++) Sleep(200);
+                Approve();
             } else {
                 Log(L"passkey rejected: " + why);
                 _cred->SetStatus(L"This passkey is not paired with this PC. Open KeyLink to add your iPhone.");
@@ -402,9 +508,16 @@ private:
     ICredentialProviderEvents* _events = nullptr;
     UINT_PTR _ctx = 0;
     HANDLE _thread = nullptr;
-    std::atomic<bool> _stop{ false };
+    std::atomic<bool> _stop{ false }, _sessionStop{ false };
+    std::atomic<int> _mode{ 0 }; // 0 = Bluetooth (FIDO hybrid), 1 = link
     friend class Credential;
 };
+
+HRESULT Credential::CommandLinkClicked(DWORD id) {
+    if (id != FI_LINK || !provider) return E_INVALIDARG;
+    provider->ToggleMode();
+    return S_OK;
+}
 
 HRESULT Credential::GetSerialization(CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE* pcpgsr,
                                      CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* pcpcs,

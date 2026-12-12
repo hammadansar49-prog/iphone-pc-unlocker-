@@ -16,6 +16,8 @@
 #include <atomic>
 #include <map>
 #include <functional>
+#include <algorithm>
+#include <ctime>
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "secur32.lib")
@@ -102,6 +104,12 @@ public:
             if (_plain.size() > 16384 || !Fill()) return false;
         }
     }
+    // Everything until the server closes the connection.
+    Bytes ReadAll(size_t limit = 1 << 20) {
+        while (_plain.size() < limit && Fill()) {}
+        Bytes out; out.swap(_plain);
+        return out;
+    }
     void Close() {
         if (_haveCtx) { DeleteSecurityContext(&_ctx); _haveCtx = false; }
         if (_haveCred) { FreeCredentialsHandle(&_cred); _haveCred = false; }
@@ -115,6 +123,7 @@ private:
     bool RawRecv() {
         uint8_t tmp[16384];
         int r = recv(_s, (char*)tmp, sizeof(tmp), 0);
+        _timedOut = r < 0 && WSAGetLastError() == WSAETIMEDOUT;
         if (r <= 0) return false;
         _in.insert(_in.end(), tmp, tmp + r);
         return true;
@@ -191,6 +200,22 @@ private:
             if (!RawRecv()) return false;
         }
     }
+public:
+    bool TimedOut() const { return _timedOut; }
+    // One '\n'-terminated line (without the newline). False on close or receive timeout (see TimedOut()).
+    bool ReadLine(std::string& line) {
+        for (;;) {
+            auto it = std::find(_plain.begin(), _plain.end(), (uint8_t)'\n');
+            if (it != _plain.end()) {
+                line.assign(_plain.begin(), it);
+                _plain.erase(_plain.begin(), it + 1);
+                return true;
+            }
+            if (_plain.size() > 65536 || !Fill()) return false;
+        }
+    }
+private:
+    bool _timedOut = false;
     SOCKET _s = INVALID_SOCKET;
     CredHandle _cred{}; CtxtHandle _ctx{};
     bool _haveCred = false, _haveCtx = false;
@@ -204,17 +229,26 @@ public:
     explicit Pool(std::function<void(const std::wstring&)> log) : _log(log) {}
     void Start(std::vector<std::wstring> hosts) {
         _t = std::thread([this, hosts] {
+            std::map<std::wstring, bool> lastOk;
             while (!_stop) {
+                bool allOk = true;
                 for (auto& h : hosts) {
                     if (_stop) break;
                     auto c = std::make_unique<Conn>();
                     std::wstring err;
                     ULONGLONG t0 = GetTickCount64();
                     bool ok = c->Connect(h, err);
-                    if (_log && !_logged[h]) { _logged[h] = true; _log(L"pre-connect " + h + (ok ? L" ok in " : L" failed: " + err + L" after ") + std::to_wstring(GetTickCount64() - t0) + L" ms"); }
+                    allOk = allOk && ok;
+                    // log the first result and every change (e.g. network came up after boot)
+                    if (_log && (!_logged[h] || lastOk[h] != ok)) {
+                        _logged[h] = true; lastOk[h] = ok;
+                        _log(L"pre-connect " + h + (ok ? L" ok in " : L" failed: " + err + L" after ") + std::to_wstring(GetTickCount64() - t0) + L" ms");
+                    }
                     if (ok) { std::lock_guard<std::mutex> l(_mu); _ready[h] = std::move(c); }
                 }
-                for (int i = 0; i < 400 && !_stop; i++) Sleep(100);
+                online = allOk;
+                // refresh every 40 s; while the network is down (e.g. right after boot) retry every 3 s
+                for (int i = 0; i < (allOk ? 400 : 30) && !_stop; i++) Sleep(100);
             }
         });
     }
@@ -229,6 +263,7 @@ public:
     }
     void Stop() { _stop = true; if (_t.joinable()) _t.join(); }
     ~Pool() { Stop(); }
+    std::atomic<bool> online{ false };
 private:
     std::thread _t;
     std::atomic<bool> _stop{ false };
@@ -237,6 +272,79 @@ private:
     std::map<std::wstring, bool> _logged;
     std::function<void(const std::wstring&)> _log;
 };
+
+// Simple HTTPS request (HTTP/1.0, so no chunked encoding) over the IPv4-first TLS client.
+// Returns the HTTP status, 0 on network error.
+inline int HttpsRequest(const char* method, const std::wstring& host, const std::string& path, const std::string& body, std::string& resp) {
+    resp.clear();
+    Conn c;
+    std::wstring err;
+    if (!c.Connect(host, err)) return 0;
+    std::string req = std::string(method) + " " + path + " HTTP/1.0\r\nHost: " + ToUtf8(host) +
+                      "\r\nUser-Agent: KeyLink/1.0\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+    if (!c.SendAll((const uint8_t*)req.data(), req.size())) return 0;
+    std::string hdr;
+    if (!c.ReadHeaders(hdr)) return 0;
+    int status = 0;
+    size_t sp = hdr.find(' ');
+    if (sp != std::string::npos) status = atoi(hdr.c_str() + sp + 1);
+    Bytes b = c.ReadAll();
+    resp.assign(b.begin(), b.end());
+    return status;
+}
+
+// ntfy.sh topic helpers (link / remote unlock transport).
+inline bool NtfyPublish(const std::wstring& topic, const std::string& text) {
+    std::string r;
+    return HttpsRequest("POST", L"ntfy.sh", "/" + ToUtf8(topic), text, r) == 200;
+}
+// Messages published to `topic` since `since` (unix seconds).
+inline bool NtfyPoll(const std::wstring& topic, long long since, std::vector<std::string>& messages) {
+    std::string resp;
+    if (HttpsRequest("GET", L"ntfy.sh", "/" + ToUtf8(topic) + "/json?poll=1&since=" + std::to_string(since), "", resp) != 200) return false;
+    size_t p = 0;
+    while ((p = resp.find("\"event\":\"message\"", p)) != std::string::npos) {
+        size_t m = resp.find("\"message\":\"", p);
+        if (m == std::string::npos) break;
+        m += 11;
+        size_t e = resp.find('"', m);
+        if (e == std::string::npos) break;
+        messages.push_back(resp.substr(m, e - m));
+        p = e;
+    }
+    return true;
+}
+
+// Waits for messages on an ntfy.sh topic over one long-lived streaming connection (no polling,
+// so no rate limits). onMessage returns true to stop. Reconnects if the stream drops.
+// Returns false only on stop/deadline; `offline` is set while the server cannot be reached.
+inline bool NtfyWait(const std::wstring& topic, long long since, ULONGLONG deadline, std::atomic<bool>* stop,
+                     std::function<bool(const std::string&)> onMessage, std::function<void(bool offline)> onState) {
+    while (!(stop && *stop) && GetTickCount64() < deadline) {
+        Conn c;
+        std::wstring err;
+        if (!c.Connect(L"ntfy.sh", err, 1000)) { if (onState) onState(true); for (int i = 0; i < 30 && !(stop && *stop); i++) Sleep(100); continue; }
+        std::string req = "GET /" + ToUtf8(topic) + "/json?since=" + std::to_string(since) +
+                          " HTTP/1.0\r\nHost: ntfy.sh\r\nUser-Agent: KeyLink/1.0\r\n\r\n";
+        if (!c.SendAll((const uint8_t*)req.data(), req.size())) continue;
+        if (onState) onState(false);
+        std::string line;
+        bool headersDone = false;
+        while (!(stop && *stop) && GetTickCount64() < deadline) {
+            if (!c.ReadLine(line)) { if (c.TimedOut()) continue; break; } // timeout = check stop flag; else reconnect
+            if (!headersDone) { if (line == "\r" || line.empty()) headersDone = true; continue; }
+            if (line.find("\"event\":\"message\"") == std::string::npos) continue;
+            size_t m = line.find("\"message\":\"");
+            if (m == std::string::npos) continue;
+            m += 11;
+            size_t e = line.find('"', m);
+            if (e == std::string::npos) continue;
+            since = (long long)time(nullptr) - 2;
+            if (onMessage(line.substr(m, e - m))) return true;
+        }
+    }
+    return false;
+}
 
 inline std::string B64Std(const Bytes& d) {
     std::string s = B64UrlEncode(d);
@@ -330,3 +438,4 @@ private:
 };
 
 } // namespace tls
+using tls::NtfyPoll;

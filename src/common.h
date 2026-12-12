@@ -187,8 +187,14 @@ inline bool DpapiUnprotect(const Bytes& in, Bytes& out) {
 }
 
 // ---------------- HTTP ----------------
-// Returns HTTP status (0 on network error). pAbort: optional handle slot so another thread can close it.
-inline int HttpPost(const std::wstring& url, const std::string& body, std::string& resp, DWORD timeoutMs, HINTERNET* pAbort = nullptr) {
+inline int HttpRequest(const wchar_t* method, const std::wstring& url, const std::string& body, std::string& resp, DWORD timeoutMs);
+inline int HttpGet(const std::wstring& url, std::string& resp, DWORD timeoutMs) { return HttpRequest(L"GET", url, "", resp, timeoutMs); }
+// Returns HTTP status (0 on network error).
+inline int HttpPost(const std::wstring& url, const std::string& body, std::string& resp, DWORD timeoutMs, HINTERNET* = nullptr) {
+    return HttpRequest(L"POST", url, body, resp, timeoutMs);
+}
+inline int HttpRequest(const wchar_t* method, const std::wstring& url, const std::string& body, std::string& resp, DWORD timeoutMs) {
+    HINTERNET* pAbort = nullptr;
     resp.clear();
     URL_COMPONENTS uc{ sizeof(uc) };
     wchar_t host[256] = {}, path[2048] = {};
@@ -202,10 +208,12 @@ inline int HttpPost(const std::wstring& url, const std::string& body, std::strin
     HINTERNET s = WinHttpOpen(L"KeyLink/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!s) return 0;
     if (pAbort) *pAbort = s;
+    BOOL ff = TRUE; // IPv6 fast fallback (option 140)
+    WinHttpSetOption(s, 140, &ff, sizeof(ff));
     WinHttpSetTimeouts(s, 10000, 10000, 10000, timeoutMs);
     int status = 0;
     HINTERNET c = WinHttpConnect(s, host, uc.nPort, 0);
-    HINTERNET r = c ? WinHttpOpenRequest(c, L"POST", fullPath.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+    HINTERNET r = c ? WinHttpOpenRequest(c, method, fullPath.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                          uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0) : nullptr;
     if (r) {
         const wchar_t* hdr = L"Content-Type: application/json\r\n";
@@ -237,7 +245,10 @@ struct Config {
     std::wstring relayUrl;  // e.g. https://keylink.name.workers.dev
     std::wstring user, domain;
     Bytes passwordBlob;     // DPAPI
-    std::vector<std::wstring> keys; // "xhex:yhex"
+    std::vector<std::wstring> keys;       // FIDO hybrid passkeys, "xhex:yhex"
+    std::vector<std::wstring> remoteKeys; // legacy web-only passkeys, "xhex:yhex"
+    bool linkUnlock = true;               // "Try another way: ask the owner to scan"
+    DWORD keyFormat = 0;                  // 3 = passkeys created for the shared web rpId
 };
 
 inline std::wstring RegGetStr(HKEY k, const wchar_t* name) {
@@ -260,12 +271,20 @@ inline bool LoadConfig(Config& c) {
         c.passwordBlob.resize(sz);
         RegQueryValueExW(k, L"Password", nullptr, nullptr, c.passwordBlob.data(), &sz);
     }
-    sz = 0;
-    if (RegQueryValueExW(k, L"Keys", nullptr, &type, nullptr, &sz) == ERROR_SUCCESS && type == REG_MULTI_SZ && sz > 0) {
-        std::wstring buf(sz / sizeof(wchar_t) + 1, L'\0');
-        RegQueryValueExW(k, L"Keys", nullptr, nullptr, (BYTE*)&buf[0], &sz);
-        for (const wchar_t* p = buf.c_str(); *p; p += wcslen(p) + 1) c.keys.push_back(p);
-    }
+    auto multi = [&](const wchar_t* name, std::vector<std::wstring>& out) {
+        DWORD t = 0, n = 0;
+        if (RegQueryValueExW(k, name, nullptr, &t, nullptr, &n) == ERROR_SUCCESS && t == REG_MULTI_SZ && n > 0) {
+            std::wstring buf(n / sizeof(wchar_t) + 1, L'\0');
+            RegQueryValueExW(k, name, nullptr, nullptr, (BYTE*)&buf[0], &n);
+            for (const wchar_t* p = buf.c_str(); *p; p += wcslen(p) + 1) out.push_back(p);
+        }
+    };
+    multi(L"Keys", c.keys);
+    multi(L"RemoteKeys", c.remoteKeys);
+    DWORD dv = 0, ds = sizeof(dv), dt = 0;
+    if (RegQueryValueExW(k, L"LinkUnlock", nullptr, &dt, (BYTE*)&dv, &ds) == ERROR_SUCCESS && dt == REG_DWORD) c.linkUnlock = dv != 0;
+    ds = sizeof(dv);
+    if (RegQueryValueExW(k, L"KeyFormat", nullptr, &dt, (BYTE*)&dv, &ds) == ERROR_SUCCESS && dt == REG_DWORD) c.keyFormat = dv;
     RegCloseKey(k);
     while (!c.relayUrl.empty() && c.relayUrl.back() == L'/') c.relayUrl.pop_back();
     return !c.user.empty();
@@ -279,7 +298,38 @@ inline std::string HostOf(const std::wstring& url) {
     return ToUtf8(host);
 }
 
-// ---------------- WebAuthn assertion verification ----------------
+// ---------------- web passkey (link / remote unlock) ----------------
+// payload: "<authenticatorData>.<clientDataJSON>.<DER signature>" (base64url), posted by the KeyLink web page.
+inline bool VerifyWebAssertion(const std::vector<std::wstring>& keys, const std::string& payload, const std::string& challenge,
+                               const std::string& rpHost, std::wstring& why) {
+    size_t a = payload.find('.'), b = a == std::string::npos ? a : payload.find('.', a + 1);
+    if (b == std::string::npos) { why = L"malformed"; return false; }
+    Bytes ad, cd, der, raw;
+    if (!B64UrlDecode(payload.substr(0, a), ad) || !B64UrlDecode(payload.substr(a + 1, b - a - 1), cd) ||
+        !B64UrlDecode(payload.substr(b + 1), der) || ad.size() < 37 || !DerToRaw(der, raw)) { why = L"bad encoding"; return false; }
+    std::string cdj(cd.begin(), cd.end());
+    if (JsonStr(cdj, "type") != "webauthn.get") { why = L"wrong type"; return false; }
+    if (JsonStr(cdj, "challenge") != challenge) { why = L"wrong challenge"; return false; }
+    if (JsonStr(cdj, "origin") != "https://" + rpHost) { why = L"wrong origin"; return false; }
+    Bytes rpHash = Sha256(rpHost);
+    if (memcmp(ad.data(), rpHash.data(), 32) != 0) { why = L"wrong rpId"; return false; }
+    if ((ad[32] & 0x05) != 0x05) { why = L"user not verified"; return false; }
+    Bytes msg = ad, cdHash = Sha256(cd);
+    msg.insert(msg.end(), cdHash.begin(), cdHash.end());
+    Bytes h = Sha256(msg);
+    for (const auto& k : keys) {
+        size_t c = k.find(L':');
+        if (c == std::wstring::npos) continue;
+        Bytes x, y;
+        if (!FromHex(ToUtf8(k.substr(0, c)), x) || !FromHex(ToUtf8(k.substr(c + 1)), y)) continue;
+        if (EcdsaP256Verify(x, y, h, raw)) return true;
+    }
+    why = L"signature does not match a paired iPhone";
+    return false;
+}
+
+
+// ---------------- WebAuthn assertion verification (legacy relay) ----------------
 // resp JSON: {"ad":b64url authenticatorData,"cd":b64url clientDataJSON,"sig":b64url DER signature}
 inline bool VerifyAssertion(const Config& cfg, const std::string& resp, const std::string& expectedChallenge) {
     Bytes ad, cd, der, raw;

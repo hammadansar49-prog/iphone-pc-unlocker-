@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>KeyLink — Unlock PC</title>
+<link rel="stylesheet" href="../keylink.css">
+</head>
+<body>
+<main class="card">
+  <div class="brand"><svg viewBox="0 0 28 28" aria-hidden="true"><circle cx="10" cy="14" r="6"/><path d="M16 14h9M21 14v4M25 14v3"/></svg>KeyLink</div>
+  <div class="lock" id="lock" aria-hidden="true">
+    <svg viewBox="0 0 64 64"><circle class="ring" cx="32" cy="32" r="30"/><circle class="arc" cx="32" cy="32" r="30"/>
+      <path class="shackle" d="M24 30v-6a8 8 0 0 1 16 0v6"/><rect class="body" x="20" y="29" width="24" height="18" rx="4"/>
+      <circle class="hole" cx="32" cy="36.5" r="2.4"/><rect class="hole" x="31" y="37" width="2" height="5" rx="1"/></svg>
+  </div>
+  <h1 id="t">Unlock this PC?</h1>
+  <p id="m">Someone at <b id="pc">a PC</b> asked you to unlock it. Only continue if you know about this request.</p>
+  <button id="b" type="button">Unlock with Face ID</button>
+  <p class="fine" id="when"></p>
+</main>
+<script src="../keylink.js"></script>
+<script>
+const [sid, pcName] = KL.parseHash();
+document.getElementById("pc").textContent = pcName || "a PC";
+document.getElementById("when").textContent = "Request opened " + new Date().toLocaleTimeString();
+if (!KL.validSid(sid)) KL.fail("This link is incomplete. Ask for a new code.", true);
+document.getElementById("b").onclick = async () => {
+  KL.busy(true, "Waiting for Face ID…");
+  try {
+    if (!window.PublicKeyCredential) throw new Error("This browser does not support passkeys. Open the link in Safari.");
+    const a = await navigator.credentials.get({ publicKey: {
+      challenge: KL.unb64u(sid), rpId: location.hostname, userVerification: "required", timeout: 120000 } });
+    const payload = [a.response.authenticatorData, a.response.clientDataJSON, a.response.signature].map(KL.b64u).join(".");
+    await KL.send(sid, payload);
+    KL.done("PC unlocked", (pcName || "The PC") + " is signing in now.");
+  } catch (e) { KL.fail(e.name === "NotAllowedError" ? "Cancelled, or no KeyLink passkey for this PC on this phone." : (e.message || e)); }
+};
+</script>
+</body>
+</html>

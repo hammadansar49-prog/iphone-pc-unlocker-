@@ -45,15 +45,15 @@ static const Color L_BG(255, 0xFF, 0xFF, 0xFF), L_TEXT(255, 0x11, 0x18, 0x27), L
     L_GREEN(255, 0x16, 0x8A, 0x4E), L_RED(255, 0xC2, 0x41, 0x0C);
 static COLORREF Ref(const Color& c) { return RGB(c.GetR(), c.GetG(), c.GetB()); }
 
-enum Page { I_WELCOME, I_LOCATION, I_PROGRESS, I_DONE, P_ACCOUNT, P_PAIR, P_APP };
-enum { ID_NEXT = 101, ID_BACK, ID_CANCEL, ID_BROWSE, ID_PATH, ID_LAUNCH, ID_USER, ID_PASS, ID_NOPASS, ID_ADD, ID_ACCT, ID_UNINST };
+enum Page { I_WELCOME, I_LOCATION, I_PROGRESS, I_DONE, P_ACCOUNT, P_PAIR, P_APP, P_LINK };
+enum { ID_NEXT = 101, ID_BACK, ID_CANCEL, ID_BROWSE, ID_PATH, ID_LAUNCH, ID_USER, ID_PASS, ID_NOPASS, ID_ADD, ID_ACCT, ID_UNINST, ID_LINK, ID_LINKOFF };
 #define WM_PAIRED (WM_APP + 1)
 #define WM_BT (WM_APP + 2)
 
 static const int W = 760, H = 500, SIDE = 236, BAR = 64;
 static const int CX = SIDE + 44, CW = W - CX - 44;
 
-static HWND g_wnd, g_next, g_back, g_cancel, g_browse, g_path, g_launch, g_user, g_pass, g_nopass, g_add, g_acct, g_uninst;
+static HWND g_wnd, g_next, g_back, g_cancel, g_browse, g_path, g_launch, g_user, g_pass, g_nopass, g_add, g_acct, g_uninst, g_link, g_linkoff;
 static HFONT g_font;
 static HBRUSH g_fieldBrush, g_whiteBrush;
 static Page g_page = I_WELCOME;
@@ -165,7 +165,14 @@ static bool WriteEmbeddedDll(const std::wstring& path) {
 }
 
 // One install step at a time so the progress page can show them. Returns false + g_err on failure.
+static bool InstallStepImpl(int step);
 static bool InstallStep(int step) {
+    static const wchar_t* names[] = { L"copy files", L"register lock screen", L"shortcuts", L"apps entry" };
+    bool ok = InstallStepImpl(step);
+    AppLog(std::wstring(L"install step ") + names[step & 3] + (ok ? L": ok" : L": FAILED " + g_err) + L" (" + g_installDir + L")");
+    return ok;
+}
+static bool InstallStepImpl(int step) {
     std::wstring dir = g_installDir, dll = dir + L"\\KeyLinkCP.dll", exe = dir + L"\\KeyLink.exe";
     switch (step) {
     case 0: // copy files
@@ -226,8 +233,10 @@ static bool InstallStep(int step) {
 }
 
 static bool Uninstall(HWND owner = nullptr) {
+    AppLog(L"uninstall requested by " + SelfPath() + L" cmd: " + GetCommandLineW());
     if (MessageBoxW(owner, L"Remove KeyLink from this PC?\n\nYour normal Windows sign-in is not affected.", L"KeyLink",
-                    MB_YESNO | MB_ICONQUESTION) != IDYES) return false;
+                    MB_YESNO | MB_ICONQUESTION) != IDYES) { AppLog(L"uninstall cancelled"); return false; }
+    AppLog(L"uninstalling");
     std::wstring dir = InstalledDir();
     DeleteFileW(DesktopLink().c_str());
     DeleteFileW(StartLink().c_str());
@@ -249,12 +258,12 @@ static bool Uninstall(HWND owner = nullptr) {
 static void ReloadConfig() {
     g_cfg = Config();
     LoadConfig(g_cfg);
-    g_fidoKeys = ReadCfgDword(L"KeyFormat") == 2 ? (int)g_cfg.keys.size() : 0;
+    g_fidoKeys = g_cfg.keyFormat >= 3 ? (int)g_cfg.keys.size() : 0; // older passkeys (other rpId) must be paired again
 }
 static bool SaveFidoKey(const Bytes& x, const Bytes& y) {
     Config cur;
     LoadConfig(cur);
-    if (ReadCfgDword(L"KeyFormat") != 2) cur.keys.clear(); // keys from the old web-link pairing don't work with FIDO
+    if (ReadCfgDword(L"KeyFormat") < 3) cur.keys.clear(); // passkeys from older versions used another rpId
     cur.keys.push_back(ToWide(ToHex(x)) + L":" + ToWide(ToHex(y)));
     std::wstring multi;
     for (auto& e : cur.keys) { multi += e; multi += L'\0'; }
@@ -262,7 +271,7 @@ static bool SaveFidoKey(const Bytes& x, const Bytes& y) {
     HKEY k = OpenCfgWrite();
     if (!k) return false;
     RegSetValueExW(k, L"Keys", 0, REG_MULTI_SZ, (const BYTE*)multi.data(), (DWORD)(multi.size() * sizeof(wchar_t)));
-    SetDword(k, L"KeyFormat", 2);
+    SetDword(k, L"KeyFormat", 3);
     RegCloseKey(k);
     return true;
 }
@@ -469,9 +478,9 @@ static void PaintApp(Graphics& g, REAL t) {
     KeyMark(g, 26, 22, 1);
     Text(g, L"KeyLink", 62, 26, 160, 24, 16, FontStyleBold, C_TEXT);
 
-    const wchar_t* nav[] = { L"Overview", L"Add iPhone", L"Windows account" };
-    int sel = g_page == P_PAIR ? 1 : g_page == P_ACCOUNT ? 2 : 0;
-    for (int i = 0; i < 3; i++) {
+    const wchar_t* nav[] = { L"Overview", L"Add iPhone", L"Windows account", L"Ask the owner" };
+    int sel = g_page == P_PAIR ? 1 : g_page == P_ACCOUNT ? 2 : g_page == P_LINK ? 3 : 0;
+    for (int i = 0; i < 4; i++) {
         REAL y = 92 + i * 46.0f;
         if (i == sel) FillRound(g, C_CHIP, 16, y - 10, SIDE - 32, 40, 10);
         SolidBrush db(i == sel ? C_BRASS : C_DIM); FE(g, &db, 36, y + 6, 8, 8);
@@ -497,8 +506,27 @@ static void PaintApp(Graphics& g, REAL t) {
         FillRound(g, C_SURF, CX, 272, CW, 44, 10);
         StrokeRound(g, fp ? C_BRASS : C_LINE, CX, 272, CW, 44, 10, fp ? 1.6f : 1);
         if (!g_err.empty()) Text(g, g_err, CX, 328, CW, 40, 13, FontStyleRegular, C_RED);
+    } else if (g_page == P_LINK) {
+        bool on = g_cfg.linkUnlock;
+        header(on ? L"ASK THE OWNER · ON" : L"ASK THE OWNER · OFF", L"Unlock when you are not there",
+               L"Someone at your PC taps “Try another way: ask the owner to scan” on the lock screen and sends you a photo of the code.");
+        FillRound(g, C_SURF, CX, 168, CW, 190, 16);
+        StrokeRound(g, C_LINE, CX, 168, CW, 190, 16);
+        const wchar_t* st[] = { L"They send you a photo of the lock screen code",
+                                L"You open it on your iPhone (tap the code in Photos)",
+                                L"Confirm with Face ID — the PC unlocks" };
+        for (int i = 0; i < 3; i++) {
+            REAL y = 190 + i * 44.0f;
+            SolidBrush cb(C_CHIP); FE(g, &cb, CX + 20, y, 26, 26);
+            Text(g, std::to_wstring(i + 1), CX + 20, y + 4, 26, 20, 13, FontStyleBold, C_TEXT, StringAlignmentCenter);
+            Text(g, st[i], CX + 58, y + 3, CW - 76, 22, 14, FontStyleRegular, C_SOFT);
+        }
+        Text(g, on ? L"Uses the same passkey as Bluetooth unlock. Also used automatically when Bluetooth is off."
+                   : L"Turned off: the lock screen only offers Bluetooth unlock.",
+             CX + 20, 324, CW - 40, 30, 12, FontStyleRegular, on ? C_FAINT : C_RED);
     } else if (g_page == P_PAIR) {
-        header(g_fidoKeys == 0 && ReadCfgDword(L"KeyFormat") != 2 ? L"STEP 2 OF 2" : L"ADD IPHONE", L"Pair your iPhone",
+        bool link = false;
+        header(g_fidoKeys == 0 && g_cfg.keyFormat < 3 ? L"STEP 2 OF 2" : L"ADD IPHONE", L"Pair your iPhone",
                L"Scan the code with the iPhone camera. Tap “Save a passkey” and confirm with Face ID. Keep Bluetooth on.");
         REAL qx = CX, qy = 166, qs = 200;
         FillRound(g, Color(255, 255, 255, 255), qx, qy, qs, qs, 14);
@@ -519,7 +547,9 @@ static void PaintApp(Graphics& g, REAL t) {
         Pen sl(Color(200, 0xD9, 0xA4, 0x41), 2);
         DL(g, &sl, qx + 12, qy + 14 + sweep * (qs - 28), qx + qs - 12, qy + 14 + sweep * (qs - 28));
 
-        const wchar_t* st[] = { L"Open the Camera app", L"Tap “Save a passkey”", L"Confirm with Face ID" };
+        const wchar_t* stPair[] = { L"Open the Camera app", L"Tap “Save a passkey”", L"Confirm with Face ID" };
+        const wchar_t* stLink[] = { L"Open the Camera app", L"Open the KeyLink link", L"Create passkey (Face ID)" };
+        const wchar_t** st = link ? stLink : stPair;
         REAL sx = CX + qs + 32;
         for (int i = 0; i < 3; i++) {
             REAL y = 176 + i * 40.0f;
@@ -541,18 +571,19 @@ static void PaintApp(Graphics& g, REAL t) {
         REAL open = LoopOpen(t, 4.0f, 2.0f);
         Padlock(g, CX + 70, 263, 1.4f, open, open > 0.5f ? C_GREEN : C_TEXT, open == 0 ? fmodf(t * 300, 360) : -1, C_BRASS);
         bool active = g_fidoKeys > 0 && !g_cfg.passwordBlob.empty();
-        REAL rx = CX + 140, ry = 192;
+        REAL rx = CX + 140, ry = 184;
         auto row = [&](const std::wstring& k, const std::wstring& v, const Color& dot) {
             Text(g, k, rx, ry, 96, 20, 13, FontStyleRegular, C_FAINT);
             SolidBrush db(dot); FE(g, &db, rx + 100, ry + 6, 8, 8);
             REAL vw = (REAL)(CX + CW) - (rx + 114) - 12;
             Text(g, v, rx + 114, ry, vw, 20, v.size() > 18 ? 12.0f : 14.0f, FontStyleBold, C_TEXT);
-            ry += 38;
+            ry += 33;
         };
         row(L"Lock screen", active ? L"Active" : L"Not set up", active ? C_GREEN : C_RED);
         row(L"iPhones", std::to_wstring(g_fidoKeys) + L" paired", g_fidoKeys ? C_GREEN : C_RED);
         row(L"Account", g_cfg.user.empty() ? L"—" : g_cfg.domain + L"\\" + g_cfg.user, C_DIM);
         row(L"Bluetooth", g_bt < 0 ? L"Checking…" : g_bt ? L"On" : L"Off — turn it on", g_bt < 0 ? C_BRASS : g_bt ? C_GREEN : C_RED);
+        row(L"Ask owner", g_cfg.linkUnlock ? L"On" : L"Off", g_cfg.linkUnlock ? C_GREEN : C_DIM);
     }
 }
 
@@ -597,7 +628,10 @@ static void ShowPage(Page p) {
     g_err.clear();
     g_pageT0 = GetTickCount();
     bool inst = !g_app;
-    Show(g_back, (inst && p == I_LOCATION) || (g_app && (p == P_PAIR || p == P_ACCOUNT) && !g_cfg.user.empty()));
+    Show(g_back, (inst && p == I_LOCATION) || (g_app && (p == P_PAIR || p == P_ACCOUNT || p == P_LINK) && !g_cfg.user.empty()));
+    Show(g_link, p == P_APP);
+    Show(g_linkoff, p == P_LINK);
+    if (p == P_LINK) SetWindowTextW(g_linkoff, g_cfg.linkUnlock ? L"Turn off" : L"Turn on");
     Show(g_cancel, inst && p != I_DONE);
     Show(g_browse, p == I_LOCATION);
     Show(g_path, p == I_LOCATION);
@@ -611,7 +645,7 @@ static void ShowPage(Page p) {
     const wchar_t* next = p == I_WELCOME ? L"Next" : p == I_LOCATION ? L"Install" : p == I_PROGRESS ? L"Next" : p == I_DONE ? L"Finish"
                         : p == P_ACCOUNT ? L"Save" : p == P_PAIR ? L"Done" : L"Lock PC now";
     SetWindowTextW(g_next, next);
-    Show(g_next, p != P_PAIR);
+    Show(g_next, p != P_PAIR && p != P_LINK);
     EnableWindow(g_next, p != I_PROGRESS);
     EnableWindow(g_cancel, p != I_PROGRESS);
     if (p == P_ACCOUNT) SetFocus(g_pass);
@@ -738,6 +772,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_add = MakeButton(h, L"Add iPhone", ID_ADD, CX, H - 68, 130, 44);
         g_acct = MakeButton(h, L"Account", ID_ACCT, CX + 142, H - 68, 110, 44);
         g_uninst = MakeButton(h, L"Uninstall", ID_UNINST, 24, H - 112, SIDE - 48, 40);
+        g_link = MakeButton(h, L"Ask the owner", ID_LINK, 24, H - 162, SIDE - 48, 40);
+        g_linkoff = MakeButton(h, L"Turn off", ID_LINKOFF, CX, H - 68, 130, 44);
         wchar_t sam[512]; ULONG sl = 512;
         std::wstring def = GetUserNameExW(NameSamCompatible, sam, &sl) ? sam : L"";
         g_user = CreateWindowW(L"EDIT", def.c_str(), WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, CX + 14, 201, CW - 28, 24, h, (HMENU)ID_USER, nullptr, nullptr);
@@ -823,7 +859,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             break;
         case ID_BACK:
             if (g_page == I_LOCATION) ShowPage(I_WELCOME);
-            else if (g_page == P_PAIR) { StopPairing(); ShowPage(P_APP); }
+            else if (g_page == P_PAIR || g_page == P_LINK) { StopPairing(); ShowPage(P_APP); }
             else if (g_page == P_ACCOUNT) ShowPage(P_APP);
             break;
         case ID_CANCEL:
@@ -833,6 +869,17 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case ID_NOPASS: AccountSave(true); break;
         case ID_ADD: StartPairing(); ShowPage(P_PAIR); break;
         case ID_ACCT: ShowPage(P_ACCOUNT); break;
+        case ID_LINK: ShowPage(P_LINK); break;
+        case ID_LINKOFF: {
+            bool turnOn = !g_cfg.linkUnlock;
+            if (!turnOn && MessageBoxW(h, L"Turn off “Ask the owner”?\n\nThe lock screen will only offer Bluetooth unlock.", L"KeyLink",
+                                       MB_YESNO | MB_ICONQUESTION) != IDYES) break;
+            if (HKEY k = OpenCfgWrite()) { SetDword(k, L"LinkUnlock", turnOn ? 1 : 0); RegCloseKey(k); }
+            AppLog(turnOn ? L"ask-the-owner unlock turned on" : L"ask-the-owner unlock turned off");
+            ReloadConfig();
+            ShowPage(P_LINK);
+            break;
+        }
         case ID_UNINST: StopPairing(); if (Uninstall(h)) DestroyWindow(h); break;
         }
         return 0;
@@ -840,6 +887,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         StopPairing();
         ReloadConfig();
         if (!w) MessageBoxW(h, L"The passkey was created but could not be saved on this PC.", L"KeyLink", MB_ICONERROR);
+        else if (l == 1) MessageBoxW(h, L"Link unlock is on.\n\nOn the lock screen choose “Use a link instead” to show a link code. "
+                                        L"Scan it yourself, or have someone send you a photo of it.", L"KeyLink", MB_ICONINFORMATION);
         ShowPage(P_APP);
         return 0;
     case WM_CLOSE:
@@ -872,6 +921,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
 
     g_installDir = InstalledDir();
     if (g_app) ReloadConfig();
+    if (g_app && !g_demo) {
+        // self-repair: put the Desktop / Start menu shortcuts back if something removed them
+        std::wstring exe = g_installDir + L"\\KeyLink.exe";
+        if (GetFileAttributesW(exe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            for (const std::wstring& lnk : { DesktopLink(), StartLink() })
+                if (GetFileAttributesW(lnk.c_str()) == INVALID_FILE_ATTRIBUTES) { MakeShortcut(lnk, exe, L"/app"); AppLog(L"shortcut restored: " + lnk); }
+        }
+    }
     if (g_demo) {
         g_app = true;
         g_cfg.user = L"Alex"; g_cfg.domain = L"WORKSTATION"; g_cfg.passwordBlob = Bytes(1, 1);

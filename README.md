@@ -57,6 +57,8 @@ KeyLink adds a passwordless sign-in option to the Windows logon and lock screen.
 - **Proximity check** — the phone must be physically near the PC (Bluetooth LE), so a photographed QR code cannot be used remotely.
 - **Works on any network** — PC and phone do not need to share a Wi-Fi network.
 - **Local verification** — the PC verifies every signature itself; no third-party server can unlock it.
+- **Ask the owner (remote unlock)** — someone at the PC sends the owner a photo of a link code; the owner confirms with Face ID from anywhere.
+- **Self-healing** — switches Bluetooth and Wi-Fi back on, waits for the network after a restart, restarts a stalled Bluetooth scanner, prefers IPv4, and falls back to Ask the owner when Bluetooth is unavailable.
 - **Password fallback** — the normal Windows password/PIN sign-in always remains available under *Sign-in options*.
 - **Standard Windows installer** — install wizard, Desktop and Start-menu shortcuts, removal from *Settings › Apps*.
 - **Desktop app** — status overview, pair additional iPhones, update the Windows account, lock the PC, uninstall.
@@ -317,11 +319,17 @@ The remaining time, typically a few seconds, is spent on the phone: emitting the
 
 ## FAQ
 
-**Can someone far away unlock my PC by scanning a photo of the QR code?**
-No. After scanning, the phone must broadcast a Bluetooth LE advert that the PC can receive, so it must be physically near the PC (typically within about 10 m). A forwarded photo or a screen share of the QR code does not work. The passkey also only exists on phones that were paired with this PC.
+**Can someone far away unlock my PC by scanning a photo of the normal (Bluetooth) QR code?**
+No. After scanning, the phone must broadcast a Bluetooth LE advert that the PC can receive, so it must be physically near the PC (typically within about 10 m).
 
-**Can I unlock a friend's PC remotely if they send me the QR code?**
-No, for the same reason. Each PC only accepts passkeys created for it, and the phone has to be within Bluetooth range.
+**My brother needs my PC while I am away. Can I unlock it remotely?**
+Yes, with **Ask the owner** (on by default). On the lock screen he taps **Try another way: ask the owner to scan**, and the tile shows a different QR code. He sends you a photo of it. You open the code on your iPhone (in Photos, tap the code), confirm with Face ID, and the PC unlocks. Only passkeys paired with this PC are accepted, Face ID is required every time, and each code works once. You can turn it off in the app → **Ask the owner**.
+
+**What if Bluetooth or Wi-Fi is switched off on the PC?**
+KeyLink switches both radios back on at the lock screen. If Bluetooth still cannot be used, the lock screen falls back to the **Ask the owner** code, which needs no Bluetooth: the owner's iPhone can scan it directly.
+
+**Does a single pairing cover both ways?**
+Yes. The passkey created during pairing works for the Bluetooth code and for Ask the owner.
 
 **Does Apple or Google see my data?**
 The tunnel service only relays encrypted bytes. The Noise handshake keys are derived from the secret in the QR code, which never leaves the PC and the phone.
@@ -330,7 +338,7 @@ The tunnel service only relays encrypted bytes. The Noise handshake keys are der
 The passkey cannot be used without Face ID or the device passcode. Sign in with the Windows password and pair a new phone in the KeyLink app.
 
 **Does it work offline?**
-The PC needs internet access to reach the tunnel service. Without it, use the normal Windows sign-in.
+The PC needs internet access in both modes (Bluetooth only proves the phone is nearby; the passkey data travels over the internet). Right after a restart KeyLink waits for the network and retries every 3 seconds. Without internet, use the normal Windows sign-in.
 
 ---
 
@@ -341,7 +349,9 @@ All components write to `C:\ProgramData\KeyLink\keylink.log`.
 | Symptom | What to check |
 |---|---|
 | KeyLink tile not on the lock screen | The app shows **Lock screen: Active**. The log contains `SetUsageScenario … config=ok keys=N`. |
-| Tile says *Turn on Bluetooth* | Enable Bluetooth on the PC. |
+| Tile says *Turn on Bluetooth* | KeyLink could not switch the radio on (log line `bluetooth:`). Use **Try another way**, or enable Bluetooth. |
+| *Ask the owner* page does not open on the phone | GitHub Pages must be enabled for this repository (Settings › Pages › Deploy from branch `main`, folder `/docs`). |
+| Not working right after a restart | Check the log for `pre-connect … ok` (network up) and `BLE watcher restarted`. KeyLink keeps retrying until both are ready. |
 | Camera does not show the passkey sheet | iOS 16+, iCloud Keychain on, scan the code straight on. |
 | Stuck at *Connecting…* | PC internet access and Bluetooth; the phone must be near the PC. Check log lines `pre-connect`, `advert received`, `ws connected` and `handshake`. |
 | *This passkey is not paired with this PC* | Pair the iPhone again in the app. |

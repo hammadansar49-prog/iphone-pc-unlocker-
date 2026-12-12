@@ -6,6 +6,7 @@
 #pragma once
 #include "common.h"
 #include "tlsws.h"
+#include "config.h"
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Devices.Bluetooth.h>
@@ -23,7 +24,9 @@
 
 namespace hyb {
 
-static const char* RP_ID = "keylink.app"; // relying party id of KeyLink passkeys
+// One passkey serves both the Bluetooth (FIDO hybrid) flow and the "ask the owner" web link,
+// so both use the web pages' host as relying party id.
+static const char* RP_ID = KL_WEB_HOST;
 
 // ======================================================================== CBOR (subset)
 struct Cbor {
@@ -329,6 +332,7 @@ public:
             _w.ScanningMode(BluetoothLEScanningMode::Active);
             _cb = onAdvert;
             _tok = _w.Received([this](auto const&, BluetoothLEAdvertisementReceivedEventArgs const& a) {
+                seen++;
                 for (auto sec : a.Advertisement().DataSections()) {
                     if (sec.DataType() != 0x16) continue;
                     auto buf = sec.Data();
@@ -350,12 +354,67 @@ public:
     }
     bool Running() { try { return _w && _w.Status() == winrt::Windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisementWatcherStatus::Started; } catch (...) { return false; } }
     void Stop() { try { if (_w) { _w.Stop(); _w.Received(_tok); } } catch (...) {} }
+    // A watcher created while Windows is still starting Bluetooth (right after boot) can stay
+    // silent; recreate it.
+    bool Restart(std::wstring& err) { Stop(); _w = nullptr; seen = 0; return Start(_cb, err); }
     ~BleScanner() { Stop(); }
+    std::atomic<int> seen{ 0 }; // all adverts received (any device) — shows the radio is working
 private:
     winrt::Windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisementWatcher _w{ nullptr };
     winrt::event_token _tok{};
     std::function<void(const Bytes&)> _cb;
 };
+
+// Switches the Wi-Fi radio on if it is off (Windows then reconnects to saved networks).
+// Returns true if Wi-Fi was off and has been switched on.
+inline bool EnsureWifiOn(std::wstring& note) {
+    try {
+        using namespace winrt::Windows::Devices::Radios;
+        auto radios = Radio::GetRadiosAsync().get();
+        bool switched = false;
+        for (auto const& r : radios) {
+            if (r.Kind() != RadioKind::WiFi || r.State() == RadioState::On) continue;
+            if (Radio::RequestAccessAsync().get() != RadioAccessStatus::Allowed) { note = L"Wi-Fi radio access denied"; continue; }
+            if (r.SetStateAsync(RadioState::On).get() == RadioAccessStatus::Allowed) { switched = true; note = L"Wi-Fi switched on"; }
+            else note = L"could not switch Wi-Fi on";
+        }
+        return switched;
+    } catch (...) { return false; }
+}
+
+// Waits until a TCP connection to the tunnel server succeeds (internet is up), up to `ms`.
+inline bool WaitForInternet(DWORD ms, std::atomic<bool>* stop) {
+    ULONGLONG end = GetTickCount64() + ms;
+    do {
+        tls::WsaInit();
+        addrinfo hints{}, *res = nullptr;
+        hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo("cable.auth.com", "443", &hints, &res) == 0 && res) { freeaddrinfo(res); return true; }
+        for (int i = 0; i < 10 && !(stop && *stop); i++) Sleep(100);
+    } while (GetTickCount64() < end && !(stop && *stop));
+    return false;
+}
+
+// Turns the Bluetooth radio on if it is off. Returns true when Bluetooth LE is on afterwards.
+inline bool EnsureBluetoothOn(std::wstring& note) {
+    try {
+        using namespace winrt::Windows::Devices::Radios;
+        auto ad = winrt::Windows::Devices::Bluetooth::BluetoothAdapter::GetDefaultAsync().get();
+        if (!ad) { note = L"no Bluetooth adapter"; return false; }
+        if (!ad.IsLowEnergySupported()) { note = L"adapter without Bluetooth LE"; return false; }
+        auto radio = ad.GetRadioAsync().get();
+        if (!radio) { note = L"no radio"; return false; }
+        if (radio.State() == RadioState::On) return true;
+        auto access = Radio::RequestAccessAsync().get();
+        if (access != RadioAccessStatus::Allowed) { note = L"radio access denied"; return false; }
+        auto r = radio.SetStateAsync(RadioState::On).get();
+        if (r != RadioAccessStatus::Allowed) { note = L"could not switch Bluetooth on"; return false; }
+        for (int i = 0; i < 30 && radio.State() != RadioState::On; i++) Sleep(100);
+        note = L"Bluetooth switched on";
+        return radio.State() == RadioState::On;
+    } catch (winrt::hresult_error const& e) { note = std::wstring(L"Bluetooth: ") + e.message().c_str(); return false; }
+    catch (...) { note = L"Bluetooth unavailable"; return false; }
+}
 
 inline bool BluetoothAvailable() {
     try {
@@ -514,10 +573,26 @@ inline bool Transact(const char* hint, const Bytes& ctapRequest, int timeoutSec,
     ULONGLONG shownAt = GetTickCount64();
 
     ULONGLONG deadline = GetTickCount64() + (ULONGLONG)timeoutSec * 1000;
+    ULONGLONG nextHealth = GetTickCount64() + 6000;
+    bool offlineShown = false;
     for (;;) {
         { std::lock_guard<std::mutex> g(mu); if (!plain.empty()) break; }
         if (cb.stop && *cb.stop) { ble.Stop(); err = L"stopped"; return false; }
         if (GetTickCount64() > deadline) { ble.Stop(); err = L"timeout"; return false; }
+        if (GetTickCount64() > nextHealth) {
+            nextHealth = GetTickCount64() + 6000;
+            // no advert from any device for 6 s, or the watcher stopped: Bluetooth was not ready, recreate it
+            if (!ble.Running() || ble.seen == 0) {
+                std::wstring note, e2;
+                EnsureBluetoothOn(note);
+                bool ok = ble.Restart(e2);
+                log(L"BLE watcher restarted (" + std::wstring(ok ? L"ok" : e2.c_str()) + (note.empty() ? L"" : L", " + note) + L")");
+            }
+            ble.seen = 0;
+            // tell the user while the network is still coming up (e.g. right after boot)
+            if (!pool.online && !offlineShown) { cb.status(L"Waiting for the network… You can scan now; it connects as soon as the PC is online."); offlineShown = true; }
+            else if (pool.online && offlineShown) { cb.status(L"Scan with your iPhone camera, then confirm with Face ID."); offlineShown = false; }
+        }
         Sleep(100);
     }
     ble.Stop();
@@ -534,6 +609,7 @@ inline bool Transact(const char* hint, const Bytes& ctapRequest, int timeoutSec,
     std::wstring path = L"/cable/connect/" + ToWide(hexR) + L"/" + ToWide(hexT);
     log(L"advert ok, tunnel " + host + path);
 
+    if (!pool.online) { cb.status(L"iPhone found. Waiting for the network…"); WaitForInternet(20000, cb.stop); }
     tls::WebSocket ws(&pool);
     ULONGLONG t0 = GetTickCount64();
     if (!ws.Connect(host, path, err)) { log(L"ws: " + err + L" after " + std::to_wstring(GetTickCount64() - t0) + L" ms"); return false; }
