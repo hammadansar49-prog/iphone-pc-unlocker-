@@ -392,6 +392,7 @@ HRESULT Credential::GetSerialization(CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPO
         return S_OK;
     }
     std::wstring pass((const wchar_t*)plain.data(), plain.size() / sizeof(wchar_t));
+    while (!pass.empty() && pass.back() == L'\0') pass.pop_back(); // blank-password accounts
     SecureZeroMemory(plain.data(), plain.size());
 
     ULONG pkg = 0;

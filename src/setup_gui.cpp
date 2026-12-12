@@ -37,7 +37,9 @@ static const Color C_BG(255, 0x0D, 0x10, 0x14), C_SIDE(255, 0x11, 0x15, 0x1B), C
 static COLORREF Ref(const Color& c) { return RGB(c.GetR(), c.GetG(), c.GetB()); }
 
 enum Page { P_WELCOME, P_ACCOUNT, P_PAIR, P_DONE };
-enum { ID_NEXT = 101, ID_BACK = 102, ID_USER = 103, ID_PASS = 104 };
+enum { ID_NEXT = 101, ID_BACK = 102, ID_USER = 103, ID_PASS = 104, ID_NOPASS = 105 };
+static HWND g_nopass;
+static bool g_hoverNoPass = false;
 #define WM_PAIRED (WM_APP + 1)
 #define WM_NETERR (WM_APP + 2)
 
@@ -404,8 +406,9 @@ static void DrawButton(DRAWITEMSTRUCT* d) {
         FillRound(g, c, 0, 0, w - 1, h - 1, 10);
         Text(g, label, 0, (h - 22) / 2, w, 22, 14, FontStyleBold, Color(255, 0x16, 0x13, 0x0B), StringAlignmentCenter);
     } else {
-        if (pressed || g_hoverBack) FillRound(g, C_CHIP, 0, 0, w - 1, h - 1, 10);
-        StrokeRound(g, g_hoverBack ? C_BRASS : Color(255, 0x33, 0x40, 0x4D), 0.5f, 0.5f, w - 2, h - 2, 10);
+        bool hv = d->CtlID == ID_NOPASS ? g_hoverNoPass : g_hoverBack;
+        if (pressed || hv) FillRound(g, C_CHIP, 0, 0, w - 1, h - 1, 10);
+        StrokeRound(g, hv ? C_BRASS : Color(255, 0x33, 0x40, 0x4D), 0.5f, 0.5f, w - 2, h - 2, 10);
         Text(g, label, 0, (h - 22) / 2, w, 22, 14, FontStyleBold, C_TEXT, StringAlignmentCenter);
     }
 }
@@ -417,6 +420,7 @@ static void ShowPage(Page p) {
     bool acc = p == P_ACCOUNT;
     ShowWindow(g_user, acc ? SW_SHOW : SW_HIDE);
     ShowWindow(g_pass, acc ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_nopass, acc ? SW_SHOW : SW_HIDE);
     ShowWindow(g_back, (p == P_ACCOUNT || p == P_PAIR) ? SW_SHOW : SW_HIDE);
     const wchar_t* next = p == P_WELCOME ? L"Install" : p == P_ACCOUNT ? L"Next" : p == P_PAIR ? L"Skip" : L"Finish";
     SetWindowTextW(g_next, next);
@@ -432,10 +436,10 @@ static void FinishInstall() {
     ShowPage(P_DONE);
 }
 
-static void AccountNext() {
+static void AccountNext(bool noPassword) {
     wchar_t ub[512] = {}, pb[512] = {};
     GetWindowTextW(g_user, ub, 512);
-    GetWindowTextW(g_pass, pb, 512);
+    if (!noPassword) GetWindowTextW(g_pass, pb, 512);
     std::wstring full = ub, pass = pb;
     SecureZeroMemory(pb, sizeof(pb));
     std::wstring domain, user;
@@ -446,19 +450,28 @@ static void AccountNext() {
         wchar_t cn[MAX_COMPUTERNAME_LENGTH + 1]; DWORD cl = MAX_COMPUTERNAME_LENGTH + 1;
         GetComputerNameW(cn, &cl); domain = cn;
     }
-    if (user.empty() || pass.empty()) { g_err = L"Enter your username and password."; InvalidateRect(g_wnd, nullptr, FALSE); return; }
-
-    SetCursor(LoadCursor(nullptr, IDC_WAIT));
-    HANDLE tok = nullptr;
-    if (!LogonUserW(user.c_str(), domain.c_str(), pass.c_str(), LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, &tok)) {
-        SecureZeroMemory(&pass[0], pass.size() * sizeof(wchar_t));
-        g_err = L"That username or password is not correct. Use your Windows password, not the PIN.";
+    if (user.empty()) { g_err = L"Enter your username."; InvalidateRect(g_wnd, nullptr, FALSE); return; }
+    if (pass.empty() && !noPassword) {
+        g_err = L"Enter your password. If this account has no password, press “No password”.";
         InvalidateRect(g_wnd, nullptr, FALSE);
         return;
     }
-    CloseHandle(tok);
+
+    SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    HANDLE tok = nullptr;
+    if (LogonUserW(user.c_str(), domain.c_str(), pass.c_str(), LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, &tok)) {
+        CloseHandle(tok);
+    } else if (!(pass.empty() && GetLastError() == ERROR_ACCOUNT_RESTRICTION)) {
+        // ERROR_ACCOUNT_RESTRICTION with an empty password = blank-password account (allowed at the lock screen)
+        if (!pass.empty()) SecureZeroMemory(&pass[0], pass.size() * sizeof(wchar_t));
+        g_err = noPassword ? L"This account has a password. Enter it above and press Next."
+                           : L"That username or password is not correct. Use your Windows password, not the PIN.";
+        InvalidateRect(g_wnd, nullptr, FALSE);
+        return;
+    }
     Bytes plain((const uint8_t*)pass.data(), (const uint8_t*)pass.data() + pass.size() * sizeof(wchar_t)), blob;
-    SecureZeroMemory(&pass[0], pass.size() * sizeof(wchar_t));
+    if (!pass.empty()) SecureZeroMemory(&pass[0], pass.size() * sizeof(wchar_t));
+    if (plain.empty()) plain.assign(2, 0); // blank password: store a single NUL (DPAPI needs data)
     bool ok = DpapiProtect(plain, blob);
     SecureZeroMemory(plain.data(), plain.size());
     HKEY k = ok ? OpenCfgWrite() : nullptr;
@@ -476,7 +489,7 @@ static void AccountNext() {
 // ---------------------------------------------------------------- window
 static WNDPROC g_btnProc;
 static LRESULT CALLBACK BtnProc(HWND h, UINT m, WPARAM w, LPARAM l) {
-    bool* hov = (h == g_next) ? &g_hoverNext : &g_hoverBack;
+    bool* hov = (h == g_next) ? &g_hoverNext : (h == g_nopass) ? &g_hoverNoPass : &g_hoverBack;
     if (m == WM_MOUSEMOVE && !*hov) {
         *hov = true; InvalidateRect(h, nullptr, FALSE);
         TRACKMOUSEEVENT t{ sizeof(t), TME_LEAVE, h, 0 }; TrackMouseEvent(&t);
@@ -498,6 +511,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_back = CreateWindowW(L"BUTTON", L"Back", WS_CHILD | BS_OWNERDRAW, W - 44 - 140 - 12 - 110, H - 68, 110, 44, h, (HMENU)ID_BACK, nullptr, nullptr);
         g_btnProc = (WNDPROC)SetWindowLongPtrW(g_next, GWLP_WNDPROC, (LONG_PTR)BtnProc);
         SetWindowLongPtrW(g_back, GWLP_WNDPROC, (LONG_PTR)BtnProc);
+        g_nopass = CreateWindowW(L"BUTTON", L"No password", WS_CHILD | BS_OWNERDRAW, CX, H - 68, 150, 44, h, (HMENU)ID_NOPASS, nullptr, nullptr);
+        SetWindowLongPtrW(g_nopass, GWLP_WNDPROC, (LONG_PTR)BtnProc);
         wchar_t sam[512]; ULONG sl = 512;
         std::wstring def = GetUserNameExW(NameSamCompatible, sam, &sl) ? sam : L"";
         g_user = CreateWindowW(L"EDIT", def.c_str(), WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, CX + 14, 201, CW - 28, 24, h, (HMENU)ID_USER, nullptr, nullptr);
@@ -538,9 +553,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (HIWORD(w) == EN_SETFOCUS || HIWORD(w) == EN_KILLFOCUS) { InvalidateRect(h, nullptr, FALSE); return 0; }
         if (LOWORD(w) == ID_NEXT) {
             if (g_page == P_WELCOME) ShowPage(P_ACCOUNT);
-            else if (g_page == P_ACCOUNT) AccountNext();
+            else if (g_page == P_ACCOUNT) AccountNext(false);
             else if (g_page == P_PAIR) { StopPairing(); FinishInstall(); }
             else DestroyWindow(h);
+        } else if (LOWORD(w) == ID_NOPASS) {
+            AccountNext(true);
         } else if (LOWORD(w) == ID_BACK) {
             if (g_page == P_PAIR) { StopPairing(); ShowPage(P_ACCOUNT); }
             else if (g_page == P_ACCOUNT) ShowPage(P_WELCOME);
