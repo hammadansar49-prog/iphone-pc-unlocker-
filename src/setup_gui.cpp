@@ -57,7 +57,7 @@ static HWND g_wnd, g_next, g_back, g_cancel, g_browse, g_path, g_launch, g_user,
 static HFONT g_font;
 static HBRUSH g_fieldBrush, g_whiteBrush;
 static Page g_page = I_WELCOME;
-static bool g_app = false, g_needReboot = false;
+static bool g_app = false, g_needReboot = false, g_demo = false;
 static std::wstring g_installDir, g_err;
 static DWORD g_t0, g_pageT0;
 static Config g_cfg;
@@ -519,7 +519,7 @@ static void PaintApp(Graphics& g, REAL t) {
         Pen sl(Color(200, 0xD9, 0xA4, 0x41), 2);
         DL(g, &sl, qx + 12, qy + 14 + sweep * (qs - 28), qx + qs - 12, qy + 14 + sweep * (qs - 28));
 
-        const wchar_t* st[] = { L"Open Camera on your iPhone", L"Tap “Save a passkey”", L"Confirm with Face ID" };
+        const wchar_t* st[] = { L"Open the Camera app", L"Tap “Save a passkey”", L"Confirm with Face ID" };
         REAL sx = CX + qs + 32;
         for (int i = 0; i < 3; i++) {
             REAL y = 176 + i * 40.0f;
@@ -539,14 +539,14 @@ static void PaintApp(Graphics& g, REAL t) {
         FillRound(g, C_SURF, CX, 168, CW, 190, 16);
         StrokeRound(g, C_LINE, CX, 168, CW, 190, 16);
         REAL open = LoopOpen(t, 4.0f, 2.0f);
-        Padlock(g, CX + 76, 263, 1.5f, open, open > 0.5f ? C_GREEN : C_TEXT, open == 0 ? fmodf(t * 300, 360) : -1, C_BRASS);
+        Padlock(g, CX + 70, 263, 1.4f, open, open > 0.5f ? C_GREEN : C_TEXT, open == 0 ? fmodf(t * 300, 360) : -1, C_BRASS);
         bool active = g_fidoKeys > 0 && !g_cfg.passwordBlob.empty();
-        REAL rx = CX + 160, ry = 192;
+        REAL rx = CX + 140, ry = 192;
         auto row = [&](const std::wstring& k, const std::wstring& v, const Color& dot) {
-            Text(g, k, rx, ry, 120, 20, 13, FontStyleRegular, C_FAINT);
-            SolidBrush db(dot); FE(g, &db, rx + 124, ry + 6, 8, 8);
-            REAL vw = (REAL)(CX + CW) - (rx + 138) - 12;
-            Text(g, v, rx + 138, ry, vw, 20, v.size() > 22 ? 12.0f : 14.0f, FontStyleBold, C_TEXT);
+            Text(g, k, rx, ry, 96, 20, 13, FontStyleRegular, C_FAINT);
+            SolidBrush db(dot); FE(g, &db, rx + 100, ry + 6, 8, 8);
+            REAL vw = (REAL)(CX + CW) - (rx + 114) - 12;
+            Text(g, v, rx + 114, ry, vw, 20, v.size() > 18 ? 12.0f : 14.0f, FontStyleBold, C_TEXT);
             ry += 38;
         };
         row(L"Lock screen", active ? L"Active" : L"Not set up", active ? C_GREEN : C_RED);
@@ -780,7 +780,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             InvalidateRect(h, &r, FALSE);
         }
         return 0;
-    case WM_BT: g_bt = (int)w; return 0;
+    case WM_BT: g_bt = g_demo ? 1 : (int)w; return 0;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: {
         PAINTSTRUCT ps;
@@ -864,6 +864,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
         std::wstring a = argv[i];
         if (a == L"uninstall" || a == L"/uninstall") return Uninstall() ? 0 : 1;
         if (a == L"/app") g_app = true;
+        if (a == L"/demo") g_demo = true; // sample data for documentation screenshots
     }
     // KeyLink.exe started without arguments from its install folder = the app
     std::wstring self = SelfPath();
@@ -871,6 +872,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
 
     g_installDir = InstalledDir();
     if (g_app) ReloadConfig();
+    if (g_demo) {
+        g_app = true;
+        g_cfg.user = L"Alex"; g_cfg.domain = L"WORKSTATION"; g_cfg.passwordBlob = Bytes(1, 1);
+        g_fidoKeys = 1;
+    }
 
     SetProcessDPIAware();
     GdiplusStartupInput gsi;

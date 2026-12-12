@@ -4,12 +4,17 @@
 
 KeyLink adds a passwordless sign-in option to the Windows logon and lock screen. It uses the same open standard that browsers use for *"Sign in with a passkey from another device"* (FIDO CTAP 2.2 hybrid transport), so **no app is required on the iPhone**: the built-in Camera recognises the code and opens the native iOS passkey sheet.
 
-> **Status:** v1.0.0 — working prototype. The original web-link flow has been verified end to end on real hardware. The native FIDO hybrid flow is implemented and passes its cryptographic self-tests; end-to-end testing with an iPhone is in progress.
+> **Status:** v1.0.0. Pairing and lock screen unlock with an iPhone over the native FIDO hybrid transport have been verified end to end on Windows 10 (22H2).
+
+<p align="center">
+  <img src="docs/screenshots/app-overview.png" width="640" alt="KeyLink desktop app — overview">
+</p>
 
 ---
 
 ## Contents
 
+- [Screenshots](#screenshots)
 - [Features](#features)
 - [How it works](#how-it-works)
 - [Architecture](#architecture)
@@ -19,10 +24,28 @@ KeyLink adds a passwordless sign-in option to the Windows logon and lock screen.
 - [Usage](#usage)
 - [Building from source](#building-from-source)
 - [Project structure](#project-structure)
+- [Performance](#performance)
+- [FAQ](#faq)
 - [Troubleshooting](#troubleshooting)
 - [Uninstalling](#uninstalling)
 - [Roadmap](#roadmap)
 - [Contact](#contact)
+
+---
+
+## Screenshots
+
+| Installer | |
+|---|---|
+| ![Setup — Welcome](docs/screenshots/installer-welcome.png) | ![Setup — Install location](docs/screenshots/installer-location.png) |
+| **Welcome** — standard Windows setup wizard | **Install location** — choose the destination folder |
+
+| KeyLink app | |
+|---|---|
+| ![App — Overview](docs/screenshots/app-overview.png) | ![App — Pair iPhone](docs/screenshots/app-pair-iphone.png) |
+| **Overview** — lock screen, paired iPhones, account and Bluetooth status | **Pair iPhone** — scan the `FIDO:/` code with the iPhone Camera |
+
+**Lock screen:** Windows runs the logon screen on a secure desktop that cannot be captured by screenshot tools. A photo of the KeyLink lock screen tile will be added in `docs/screenshots/`.
 
 ---
 
@@ -67,7 +90,8 @@ KeyLink adds a passwordless sign-in option to the Windows logon and lock screen.
 | Component | File(s) | Runs in | Responsibility |
 |---|---|---|---|
 | **Credential Provider** | `KeyLinkCP.dll` (`src/provider.cpp`) | `LogonUI.exe` (SYSTEM) | Adds the KeyLink tile to the logon/lock screen, renders the QR code, runs the hybrid transaction, verifies the assertion, and hands the credentials to Windows (LSA). |
-| **Hybrid transport** | `src/hybrid.h` | DLL and app | FIDO CTAP 2.2 hybrid client: QR payload, BLE advert discovery, tunnel WebSocket, Noise handshake, encrypted CTAP messaging. |
+| **Hybrid transport** | `src/hybrid.h` | DLL and app | FIDO CTAP 2.2 hybrid client: QR payload, BLE advert discovery, Noise handshake, encrypted CTAP messaging. |
+| **Tunnel client** | `src/tlsws.h` | DLL and app | Schannel TLS + WebSocket client with a connection pool that pre-connects to the tunnel servers while the QR code is shown. |
 | **Installer / App** | `KeyLinkSetup.exe` → installed as `KeyLink.exe` (`src/setup_gui.cpp`) | User session (elevated) | Setup wizard; desktop app for account setup, iPhone pairing (CTAP `makeCredential`), status, lock, and uninstall. |
 | **QR encoder** | `src/qrcode.h` | DLL and app | Dependency-free QR generator (numeric, alphanumeric and byte segments; ECC L/M). |
 | **Shared utilities** | `src/common.h` | DLL and app | SHA-256, ECDSA P-256 verification, DPAPI, encoding helpers, configuration storage. |
@@ -130,7 +154,7 @@ KeyLink adds a passwordless sign-in option to the Windows logon and lock screen.
 | QR payload | CBOR map `{0: compressed P-256 identity key, 1: 16-byte secret, 2: known tunnel domains, 3: timestamp, 4: false, 5: "ga" / "mc"}`, digit-encoded (7 bytes → 17 digits) after the `FIDO:/` prefix. |
 | Key derivation | HKDF-SHA256 over the QR secret: EID key (64 B), tunnel ID (16 B), PSK (32 B, salted with the decrypted advert). |
 | Proximity | BLE service data (UUID `0xFFF9`/`0xFDE2`): AES-256 block + 4-byte HMAC-SHA256 tag, decrypted with the EID key. |
-| Transport | WebSocket (`fido.cable` sub-protocol) to the tunnel domain announced in the advert. |
+| Transport | WebSocket (`fido.cable` sub-protocol) to the tunnel domain announced in the advert, over a TLS connection opened in advance (IPv4 preferred, refreshed every 40 s). |
 | Handshake | `Noise_KNpsk0_P256_AESGCM_SHA256`. The PC is the initiator, its static key is the QR identity key. |
 | Messages | AES-256-GCM, 32-byte padding granularity, CTAP message type prefix. |
 | CTAP | `authenticatorMakeCredential` (pairing, ES256, resident key) and `authenticatorGetAssertion` (unlock). |
@@ -248,21 +272,65 @@ powershell -ExecutionPolicy Bypass -File tools\make_icon.ps1
 ├── src/
 │   ├── provider.cpp       Credential Provider (lock screen tile, logon serialization)
 │   ├── provider.def       DLL exports
-│   ├── hybrid.h           FIDO CTAP 2.2 hybrid transport (BLE, tunnel, Noise, CTAP, CBOR)
+│   ├── hybrid.h           FIDO CTAP 2.2 hybrid transport (BLE, Noise, CTAP, CBOR)
+│   ├── tlsws.h            Schannel TLS + WebSocket client with pre-connection pool
 │   ├── setup_gui.cpp      Installer wizard + KeyLink desktop app
 │   ├── common.h           Crypto, encoding, DPAPI, config helpers
 │   ├── qrcode.h           QR code encoder
 │   ├── config.h           Version and build settings
 │   ├── setup.rc           Resources (embedded DLL, icon)
 │   └── keylink.ico        Application icon
+├── docs/screenshots/       Images used in this README
 ├── tools/
 │   ├── hybtest.cpp        Crypto self-tests
+│   ├── wstest.cpp         Tunnel connection timing test
 │   ├── qrtest.cpp         QR encoder scan test
 │   └── make_icon.ps1      Icon generator
 └── relay/                 Legacy web-link relay (Cloudflare Worker), optional
     ├── worker.js
     └── wrangler.toml
 ```
+
+---
+
+## Performance
+
+The PC keeps everything it controls off the critical path:
+
+| Optimisation | Effect |
+|---|---|
+| Bluetooth scanning starts **before** the QR code is displayed | The phone's first advert is never missed |
+| TLS connections to both tunnel servers are opened **while the QR code is on screen** | After the scan only the WebSocket upgrade remains |
+| IPv4 is tried before IPv6 | No stalls on networks with broken IPv6 |
+| `TCP_NODELAY` and a single round-trip upgrade | Minimal latency per message |
+
+Measured on a home broadband connection (Windows 10):
+
+| Step | Before | After |
+|---|---|---|
+| Tunnel connection (`cable.auth.com`) | 3.6 – 6.8 s | **≈ 0.3 s** |
+| Tunnel connection (`cable.ua5v.com`) | ≈ 1.1 s | **≈ 0.3 s** |
+
+The remaining time, typically a few seconds, is spent on the phone: emitting the Bluetooth advert after the scan, the Noise handshake through the vendor's tunnel, and Face ID. This is comparable to signing in to a website with a passkey from another device.
+
+---
+
+## FAQ
+
+**Can someone far away unlock my PC by scanning a photo of the QR code?**
+No. After scanning, the phone must broadcast a Bluetooth LE advert that the PC can receive, so it must be physically near the PC (typically within about 10 m). A forwarded photo or a screen share of the QR code does not work. The passkey also only exists on phones that were paired with this PC.
+
+**Can I unlock a friend's PC remotely if they send me the QR code?**
+No, for the same reason. Each PC only accepts passkeys created for it, and the phone has to be within Bluetooth range.
+
+**Does Apple or Google see my data?**
+The tunnel service only relays encrypted bytes. The Noise handshake keys are derived from the secret in the QR code, which never leaves the PC and the phone.
+
+**What happens if the phone is lost?**
+The passkey cannot be used without Face ID or the device passcode. Sign in with the Windows password and pair a new phone in the KeyLink app.
+
+**Does it work offline?**
+The PC needs internet access to reach the tunnel service. Without it, use the normal Windows sign-in.
 
 ---
 
@@ -275,7 +343,7 @@ All components write to `C:\ProgramData\KeyLink\keylink.log`.
 | KeyLink tile not on the lock screen | The app shows **Lock screen: Active**. The log contains `SetUsageScenario … config=ok keys=N`. |
 | Tile says *Turn on Bluetooth* | Enable Bluetooth on the PC. |
 | Camera does not show the passkey sheet | iOS 16+, iCloud Keychain on, scan the code straight on. |
-| Stuck at *Connecting…* | PC internet access; log lines starting with `ws:` or `handshake:`. |
+| Stuck at *Connecting…* | PC internet access and Bluetooth; the phone must be near the PC. Check log lines `pre-connect`, `advert received`, `ws connected` and `handshake`. |
 | *This passkey is not paired with this PC* | Pair the iPhone again in the app. |
 | *KeyLink could not sign in* | The Windows password changed. Update it in the app → **Account**. |
 | App shows **0 paired** after an update | Passkeys from the old web-link flow are not compatible. Pair again. |
@@ -293,7 +361,7 @@ This removes the credential provider, configuration, files and shortcuts. Files 
 
 ## Roadmap
 
-- End-to-end validation of the hybrid flow on iOS and Android
+- Validation on Android and Windows 11
 - Signed installer and DLL (Authenticode)
 - Optional *KeyLink only* mode (hide other sign-in tiles)
 - Multiple Windows accounts per PC
