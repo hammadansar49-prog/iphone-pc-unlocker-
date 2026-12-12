@@ -367,10 +367,23 @@ inline bool BluetoothAvailable() {
 // ======================================================================== WebSocket (WinHTTP)
 class WebSocket {
 public:
+    // Networks with broken IPv6 make WinHTTP hang on the AAAA addresses: enable Happy Eyeballs and retry once.
     bool Connect(const std::wstring& host, const std::wstring& path, std::wstring& err) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            if (ConnectOnce(host, path, err)) return true;
+            Close();
+        }
+        return false;
+    }
+    bool ConnectOnce(const std::wstring& host, const std::wstring& path, std::wstring& err) {
         _s = WinHttpOpen(L"KeyLink/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (!_s) { err = L"WinHTTP open failed"; return false; }
-        WinHttpSetTimeouts(_s, 10000, 10000, 10000, 60000);
+#ifndef WINHTTP_OPTION_IPV6_FAST_FALLBACK
+#define WINHTTP_OPTION_IPV6_FAST_FALLBACK 140
+#endif
+        BOOL on = TRUE;
+        WinHttpSetOption(_s, WINHTTP_OPTION_IPV6_FAST_FALLBACK, &on, sizeof(on));
+        WinHttpSetTimeouts(_s, 15000, 15000, 15000, 60000);
         _c = WinHttpConnect(_s, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
         HINTERNET r = _c ? WinHttpOpenRequest(_c, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
         if (!r) { err = L"Could not reach " + host; return false; }
@@ -468,7 +481,9 @@ inline bool Transact(const char* hint, const Bytes& ctapRequest, int timeoutSec,
     log(L"advert ok, tunnel " + host + path);
 
     WebSocket ws;
-    if (!ws.Connect(host, path, err)) { log(L"ws: " + err); return false; }
+    ULONGLONG t0 = GetTickCount64();
+    if (!ws.Connect(host, path, err)) { log(L"ws: " + err + L" after " + std::to_wstring(GetTickCount64() - t0) + L" ms"); return false; }
+    log(L"ws connected in " + std::to_wstring(GetTickCount64() - t0) + L" ms");
 
     // ---- Noise KNpsk0 handshake (initiator)
     Bytes psk = Derive(secret, plain, kPSK, 32);
