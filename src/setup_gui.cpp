@@ -171,8 +171,19 @@ static bool InstallStep(int step) {
     case 0: // copy files
         SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
         if (!WriteEmbeddedDll(dll)) { g_err = L"Could not write files to " + dir; return false; }
-        if (_wcsicmp(SelfPath().c_str(), exe.c_str()) != 0 && !CopyFileW(SelfPath().c_str(), exe.c_str(), FALSE)) {
-            g_err = L"Could not copy KeyLink.exe to " + dir; return false;
+        if (_wcsicmp(SelfPath().c_str(), exe.c_str()) != 0) {
+            // close a running KeyLink app (window class KeyLinkWnd, other than this setup window)
+            for (HWND w = FindWindowW(L"KeyLinkWnd", nullptr); w; w = FindWindowExW(nullptr, w, L"KeyLinkWnd", nullptr))
+                if (w != g_wnd) PostMessageW(w, WM_CLOSE, 0, 0);
+            for (int i = 0; i < 20 && !CopyFileW(SelfPath().c_str(), exe.c_str(), FALSE); i++) Sleep(100);
+            if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES || !CopyFileW(SelfPath().c_str(), exe.c_str(), FALSE)) {
+                // still in use: move the running copy aside (allowed for running exes) and remove it after reboot
+                std::wstring old = exe + L".old";
+                DeleteFileW(old.c_str());
+                MoveFileExW(exe.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING);
+                MoveFileExW(old.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+                if (!CopyFileW(SelfPath().c_str(), exe.c_str(), FALSE)) { g_err = L"Could not copy KeyLink.exe to " + dir + L". Close KeyLink and try again."; return false; }
+            }
         }
         return true;
     case 1: { // register the lock screen sign-in
