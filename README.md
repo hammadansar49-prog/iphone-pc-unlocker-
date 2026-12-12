@@ -28,17 +28,19 @@ Visual Studio 2022 Build Tools ("Desktop development with C++") chahiye. Phir:
 ```powershell
 .\build.bat
 ```
-Isse `out\KeyLinkCP.dll` aur `out\KeyLinkSetup.exe` banenge.
+Isse ek hi file banegi: `out\KeyLinkSetup.exe` (graphical installer, lock screen DLL iske andar hai).
+Relay ka URL `src\config.h` mein `KL_DEFAULT_RELAY` hai. Pakka relay banne par wahan badal kar dobara build karein.
 
 ## 3) Kisi bhi PC par install
-`out` folder us PC par copy karein aur `KeyLinkSetup.exe` ko as Administrator chalayein:
-1. Relay URL daalein.
-2. Windows username aur password daalein (Microsoft account hai to uska password).
-3. Screen par aaya pairing QR iPhone se scan karein, phir "Passkey banayein" dabayein aur Face ID karein.
-4. Win+L dabayein. "KeyLink" tile par QR aayega. Scan karein, Face ID karein, aur PC unlock ho jayega.
+Sirf `KeyLinkSetup.exe` us PC par copy karke double-click karein. Ye wizard khulega:
+1. **Welcome**: "Install" dabayein.
+2. **Windows account**: username pehle se bhara hota hai. Windows password daalein (PIN nahi).
+3. **Pair iPhone**: screen ka QR iPhone camera se scan karein, "Passkey banayein" dabayein aur Face ID karein.
+4. **Finish**: Win+L dabayein, "KeyLink" tile chunein, QR scan karein aur Face ID karein. PC unlock ho jayega.
 
-Doosra iPhone jodne ke liye: `KeyLinkSetup.exe pair`
-Hatane ke liye: `KeyLinkSetup.exe uninstall`
+KeyLink `C:\Program Files\KeyLink` mein install hota hai.
+Hatane ke liye: Settings › Apps › KeyLink › Uninstall.
+Doosra iPhone jodne ke liye setup dobara chalayein.
 
 ## Note
 - Pehle Virtual Machine mein test karein.
