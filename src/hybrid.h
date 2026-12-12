@@ -16,6 +16,7 @@
 #include <functional>
 #include <ctime>
 #include <map>
+#include <thread>
 
 #pragma comment(lib, "windowsapp.lib")
 
@@ -365,9 +366,59 @@ inline bool BluetoothAvailable() {
 }
 
 // ======================================================================== WebSocket (WinHTTP)
+#ifndef WINHTTP_OPTION_IPV6_FAST_FALLBACK
+#define WINHTTP_OPTION_IPV6_FAST_FALLBACK 140
+#endif
+inline HINTERNET OpenSession() {
+    HINTERNET s = WinHttpOpen(L"KeyLink/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!s) return nullptr;
+    BOOL on = TRUE; // networks with broken IPv6 otherwise hang on the AAAA addresses
+    WinHttpSetOption(s, WINHTTP_OPTION_IPV6_FAST_FALLBACK, &on, sizeof(on));
+    WinHttpSetTimeouts(s, 15000, 15000, 15000, 60000);
+    return s;
+}
+
+// Keeps DNS + TCP + TLS to the tunnel servers warm while the QR code is on screen, so the
+// WebSocket upgrade after the scan reuses a pooled connection instead of starting from zero.
+class TunnelWarmer {
+public:
+    explicit TunnelWarmer(std::function<void(const std::wstring&)> log) : _log(log) { _s = OpenSession(); }
+    HINTERNET Session() const { return _s; }
+    void Start() {
+        if (!_s) return;
+        _t = std::thread([this] {
+            while (!_stop) {
+                for (const wchar_t* h : { L"cable.auth.com", L"cable.ua5v.com" }) if (!_stop) Ping(h);
+                for (int i = 0; i < 450 && !_stop; i++) Sleep(100); // refresh every 45 s
+            }
+        });
+    }
+    void Stop() { _stop = true; if (_t.joinable()) _t.join(); }
+    ~TunnelWarmer() { Stop(); if (_s) WinHttpCloseHandle(_s); }
+private:
+    void Ping(const wchar_t* host) {
+        ULONGLONG t0 = GetTickCount64();
+        HINTERNET c = WinHttpConnect(_s, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+        HINTERNET r = c ? WinHttpOpenRequest(c, L"GET", L"/", nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
+        bool ok = r && WinHttpSendRequest(r, nullptr, 0, nullptr, 0, 0, 0) && WinHttpReceiveResponse(r, nullptr);
+        if (ok) { // drain the body so the connection goes back to the pool
+            DWORD avail = 0, rd = 0; char buf[1024];
+            while (WinHttpQueryDataAvailable(r, &avail) && avail) if (!WinHttpReadData(r, buf, std::min<DWORD>(avail, sizeof(buf)), &rd) || !rd) break;
+        }
+        if (r) WinHttpCloseHandle(r);
+        if (c) WinHttpCloseHandle(c);
+        if (_log && !_logged[host]) { _logged[host] = true; _log(std::wstring(L"warm-up ") + host + (ok ? L" ok in " : L" failed after ") + std::to_wstring(GetTickCount64() - t0) + L" ms"); }
+    }
+    HINTERNET _s = nullptr;
+    std::thread _t;
+    std::atomic<bool> _stop{ false };
+    std::map<std::wstring, bool> _logged;
+    std::function<void(const std::wstring&)> _log;
+};
+
 class WebSocket {
 public:
-    // Networks with broken IPv6 make WinHTTP hang on the AAAA addresses: enable Happy Eyeballs and retry once.
+    explicit WebSocket(HINTERNET sharedSession = nullptr) : _shared(sharedSession) {}
     bool Connect(const std::wstring& host, const std::wstring& path, std::wstring& err) {
         for (int attempt = 0; attempt < 2; attempt++) {
             if (ConnectOnce(host, path, err)) return true;
@@ -376,14 +427,8 @@ public:
         return false;
     }
     bool ConnectOnce(const std::wstring& host, const std::wstring& path, std::wstring& err) {
-        _s = WinHttpOpen(L"KeyLink/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        _s = _shared ? _shared : OpenSession();
         if (!_s) { err = L"WinHTTP open failed"; return false; }
-#ifndef WINHTTP_OPTION_IPV6_FAST_FALLBACK
-#define WINHTTP_OPTION_IPV6_FAST_FALLBACK 140
-#endif
-        BOOL on = TRUE;
-        WinHttpSetOption(_s, WINHTTP_OPTION_IPV6_FAST_FALLBACK, &on, sizeof(on));
-        WinHttpSetTimeouts(_s, 15000, 15000, 15000, 60000);
         _c = WinHttpConnect(_s, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
         HINTERNET r = _c ? WinHttpOpenRequest(_c, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
         if (!r) { err = L"Could not reach " + host; return false; }
@@ -418,11 +463,12 @@ public:
     void Close() {
         if (_ws) { WinHttpWebSocketClose(_ws, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0); WinHttpCloseHandle(_ws); _ws = nullptr; }
         if (_c) { WinHttpCloseHandle(_c); _c = nullptr; }
-        if (_s) { WinHttpCloseHandle(_s); _s = nullptr; }
+        if (_s && _s != _shared) WinHttpCloseHandle(_s);
+        _s = nullptr;
     }
     ~WebSocket() { Close(); }
 private:
-    HINTERNET _s = nullptr, _c = nullptr, _ws = nullptr;
+    HINTERNET _s = nullptr, _c = nullptr, _ws = nullptr, _shared = nullptr;
 };
 
 // ======================================================================== one hybrid transaction
@@ -443,7 +489,9 @@ inline bool Transact(const char* hint, const Bytes& ctapRequest, int timeoutSec,
     Bytes eidKey = Derive(secret, {}, kEIDKey, 64);
     Bytes aesKey(eidKey.begin(), eidKey.begin() + 32), macKey(eidKey.begin() + 32, eidKey.end());
 
-    cb.showQr(BuildQr(identity, secret, hint));
+    // warm the tunnel connections while the user is scanning
+    TunnelWarmer warm(log);
+    warm.Start();
 
     std::mutex mu;
     Bytes plain;
@@ -460,6 +508,10 @@ inline bool Transact(const char* hint, const Bytes& ctapRequest, int timeoutSec,
     }, bleErr);
     if (!bleOk) { err = bleErr; log(L"BLE: " + bleErr); return false; }
 
+    // Bluetooth is already listening when the code appears, so no advert is missed
+    cb.showQr(BuildQr(identity, secret, hint));
+    ULONGLONG shownAt = GetTickCount64();
+
     ULONGLONG deadline = GetTickCount64() + (ULONGLONG)timeoutSec * 1000;
     for (;;) {
         { std::lock_guard<std::mutex> g(mu); if (!plain.empty()) break; }
@@ -468,6 +520,7 @@ inline bool Transact(const char* hint, const Bytes& ctapRequest, int timeoutSec,
         Sleep(100);
     }
     ble.Stop();
+    log(L"advert received " + std::to_wstring((GetTickCount64() - shownAt) / 1000) + L" s after the QR appeared");
     cb.status(L"iPhone found. Connecting…");
 
     Bytes routing(plain.begin() + 11, plain.begin() + 14);
@@ -480,7 +533,7 @@ inline bool Transact(const char* hint, const Bytes& ctapRequest, int timeoutSec,
     std::wstring path = L"/cable/connect/" + ToWide(hexR) + L"/" + ToWide(hexT);
     log(L"advert ok, tunnel " + host + path);
 
-    WebSocket ws;
+    WebSocket ws(warm.Session());
     ULONGLONG t0 = GetTickCount64();
     if (!ws.Connect(host, path, err)) { log(L"ws: " + err + L" after " + std::to_wstring(GetTickCount64() - t0) + L" ms"); return false; }
     log(L"ws connected in " + std::to_wstring(GetTickCount64() - t0) + L" ms");
