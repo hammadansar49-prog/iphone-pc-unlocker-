@@ -1,0 +1,8 @@
+out/
+dist/
+tools/cloudflared/
+relay/.wrangler/
+node_modules/
+*.obj
+*.exp
+*.lib

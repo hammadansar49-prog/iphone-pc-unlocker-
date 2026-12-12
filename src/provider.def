@@ -1,0 +1,4 @@
+LIBRARY KeyLinkCP
+EXPORTS
+    DllCanUnloadNow PRIVATE
+    DllGetClassObject PRIVATE
