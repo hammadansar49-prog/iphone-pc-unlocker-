@@ -5,6 +5,7 @@
 // tunnel server (end-to-end encrypted with a Noise handshake).
 #pragma once
 #include "common.h"
+#include "tlsws.h"
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Devices.Bluetooth.h>
@@ -490,8 +491,8 @@ inline bool Transact(const char* hint, const Bytes& ctapRequest, int timeoutSec,
     Bytes aesKey(eidKey.begin(), eidKey.begin() + 32), macKey(eidKey.begin() + 32, eidKey.end());
 
     // warm the tunnel connections while the user is scanning
-    TunnelWarmer warm(log);
-    warm.Start();
+    tls::Pool pool(log);
+    pool.Start({ L"cable.auth.com", L"cable.ua5v.com" });
 
     std::mutex mu;
     Bytes plain;
@@ -533,10 +534,10 @@ inline bool Transact(const char* hint, const Bytes& ctapRequest, int timeoutSec,
     std::wstring path = L"/cable/connect/" + ToWide(hexR) + L"/" + ToWide(hexT);
     log(L"advert ok, tunnel " + host + path);
 
-    WebSocket ws(warm.Session());
+    tls::WebSocket ws(&pool);
     ULONGLONG t0 = GetTickCount64();
     if (!ws.Connect(host, path, err)) { log(L"ws: " + err + L" after " + std::to_wstring(GetTickCount64() - t0) + L" ms"); return false; }
-    log(L"ws connected in " + std::to_wstring(GetTickCount64() - t0) + L" ms");
+    log(L"ws connected in " + std::to_wstring(GetTickCount64() - t0) + L" ms" + (ws.reused ? L" (pre-connected)" : L" (new connection)"));
 
     // ---- Noise KNpsk0 handshake (initiator)
     Bytes psk = Derive(secret, plain, kPSK, 32);
