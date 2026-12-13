@@ -167,7 +167,35 @@ static bool WriteEmbeddedDll(const std::wstring& path) {
 // One install step at a time so the progress page can show them. Returns false + g_err on failure.
 // Windows policy "Assign a default credential provider": LogonUI otherwise shows the provider
 // used last (e.g. the password after one password sign-in) instead of KeyLink.
+// Policy "Do not display the lock screen": after start-up and Win+L Windows goes straight to the
+// sign-in screen, so the KeyLink QR code is visible without pressing a key. Removed on uninstall
+// only if KeyLink was the one that set it (marker value).
+static void SetNoLockScreen(bool on) {
+    const wchar_t* pol = L"SOFTWARE\\Policies\\Microsoft\\Windows\\Personalization";
+    if (on) {
+        HKEY k = nullptr;
+        DWORD cur = 0, sz = sizeof(cur);
+        bool already = RegGetValueW(HKEY_LOCAL_MACHINE, pol, L"NoLockScreen", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, nullptr, &cur, &sz) == ERROR_SUCCESS && cur == 1;
+        if (!already && (k = CreateKey(pol))) {
+            SetDword(k, L"NoLockScreen", 1);
+            SetDword(k, L"KeyLinkSetNoLockScreen", 1);
+            RegCloseKey(k);
+        }
+    } else {
+        HKEY k = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, pol, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &k) == ERROR_SUCCESS) {
+            DWORD m = 0, sz = sizeof(m);
+            if (RegQueryValueExW(k, L"KeyLinkSetNoLockScreen", nullptr, nullptr, (BYTE*)&m, &sz) == ERROR_SUCCESS && m == 1) {
+                RegDeleteValueW(k, L"NoLockScreen");
+                RegDeleteValueW(k, L"KeyLinkSetNoLockScreen");
+            }
+            RegCloseKey(k);
+        }
+    }
+}
+
 static void SetDefaultProvider(bool on) {
+    SetNoLockScreen(on);
     const wchar_t* pol = L"SOFTWARE\\Policies\\Microsoft\\Windows\\System";
     if (on) { if (HKEY k = CreateKey(pol)) { SetStr(k, L"DefaultCredentialProvider", CLSID_STR); RegCloseKey(k); } }
     else {
