@@ -109,9 +109,9 @@ inline HBITMAP Render(const qr::Code& code, int theme, REAL angle) {
         }
         }
 
-        // QR on white in the middle (3 px modules, quiet zone 2)
+        // QR on white in the middle (4 px modules, quiet zone 2); drawn over the ring
         if (code.size > 0) {
-            int px = 3, total = code.size + 4, side = total * px;
+            int px = code.size <= 33 ? 4 : 3, total = code.size + 4, side = total * px;
             REAL o = (W - side) / 2.0f;
             SolidBrush white(Color(255, 255, 255, 255));
             GraphicsPath rr; REAL r = 7, d = 2 * r;

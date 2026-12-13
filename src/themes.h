@@ -59,8 +59,12 @@ inline void Draw(Graphics& g, int id, REAL w, REAL h) {
         Grid(g, 48, Color(9, 255, 255, 255), W, H);
         COLORREF brass = RGB(0xD9, 0xA4, 0x41);
         const REAL radii[] = { 190, 250, 330, 430, 560 }; const BYTE al[] = { 140, 72, 41, 23, 13 };
-        // the bright inner ring + ticks turn in the animated sign-in tile; only faint outer rings stay here
-        for (int i = 2; i < 5; i++) Ring(g, cx, cy, radii[i], A(al[i], brass), 1.0f);
+        for (int i = 0; i < 5; i++) Ring(g, cx, cy, radii[i], A(al[i], brass), i == 0 ? 1.5f : 1.0f);
+        Pen tick(A(90, brass), 2);
+        for (int i = 0; i < 60; i++) {
+            REAL a = i * PI / 30, r2 = i % 5 == 0 ? 222.0f : 212.0f;
+            g.DrawLine(&tick, cx + 202 * cosf(a), cy + 202 * sinf(a), cx + r2 * cosf(a), cy + r2 * sinf(a));
+        }
         KeyMark(g, 56, 44, 1.0f, A(255, brass));
         Text(g, L"KEYLINK SECURE SIGN-IN", 92, 49, 15, FontStyleBold, Color(255, 0xE8, 0xEB, 0xEF));
     } else if (id == 1) { // Blueprint
@@ -80,6 +84,10 @@ inline void Draw(Graphics& g, int id, REAL w, REAL h) {
         g.DrawLine(&sk, 1286.0f, 190.0f, 1406.0f, 190.0f);
         g.DrawLine(&sk, 1380.0f, 190.0f, 1380.0f, 220.0f);
         g.DrawLine(&sk, 1406.0f, 190.0f, 1406.0f, 212.0f);
+        Pen dash(A(90, ink), 1); REAL pat[] = { 4, 6 }; dash.SetDashPattern(pat, 2);
+        g.DrawEllipse(&dash, cx - 168, cy - 168, 336.0f, 336.0f);
+        g.DrawLine(&dash, cx, cy - 210, cx, cy + 210);
+        g.DrawLine(&dash, cx - 210, cy, cx + 210, cy);
         Text(g, L"FIG. 1 — PADLOCK, SHACKLE RELEASE", 100, by + 166, 11, FontStyleRegular, A(255, ink), L"Consolas");
         Text(g, L"FIG. 2 — KEY, P-256", 1194, 118, 11, FontStyleRegular, A(255, ink), L"Consolas");
         Text(g, L"KEYLINK / SIGN-IN", 56, 44, 13, FontStyleRegular, A(255, ink), L"Consolas");
@@ -88,7 +96,19 @@ inline void Draw(Graphics& g, int id, REAL w, REAL h) {
         SolidBrush bg(Color(255, 0x07, 0x07, 0x07)); g.FillRectangle(&bg, 0.0f, 0.0f, W, H);
         COLORREF brass = RGB(0xC9, 0xA1, 0x5A);
         SolidBrush face(Color(255, 0x14, 0x11, 0x0C)); g.FillEllipse(&face, cx - 372, cy - 372, 744.0f, 744.0f);
-        // the turning dial itself is drawn in the animated sign-in tile
+        Ring(g, cx, cy, 372, A(128, brass), 2);
+        Ring(g, cx, cy, 300, A(64, brass));
+        Ring(g, cx, cy, 160, A(102, brass));
+        FontFamily ff(L"Segoe UI"); Font f(&ff, 15, FontStyleBold, UnitPixel);
+        SolidBrush nb(A(255, brass));
+        StringFormat ctr; ctr.SetAlignment(StringAlignmentCenter); ctr.SetLineAlignment(StringAlignmentCenter);
+        for (int i = 0; i < 100; i++) {
+            REAL a = -PI / 2 + i * PI / 50; bool big = i % 10 == 0, mid = i % 5 == 0;
+            REAL r2 = big ? 352.0f : mid ? 342.0f : 332.0f;
+            Pen p(A(big ? 230 : 115, brass), big ? 2.4f : 1.2f);
+            g.DrawLine(&p, cx + 318 * cosf(a), cy + 318 * sinf(a), cx + r2 * cosf(a), cy + r2 * sinf(a));
+            if (big) { wchar_t n[8]; swprintf_s(n, L"%d", i); g.DrawString(n, -1, &f, PointF(cx + 290 * cosf(a), cy + 290 * sinf(a)), &ctr, &nb); }
+        }
         Text(g, L"KEYLINK", 56, 50, 13, FontStyleBold, A(255, brass));
     } else { // Paper
         SolidBrush bg(Color(255, 0xF1, 0xED, 0xE4)); g.FillRectangle(&bg, 0.0f, 0.0f, W, H);
@@ -99,6 +119,8 @@ inline void Draw(Graphics& g, int id, REAL w, REAL h) {
         g.DrawLine(&vert, 1140.0f, 0.0f, 1140.0f, H);
         // ink seal: Windows writes white text in the middle, so the middle stays dark
         SolidBrush ink(Color(255, 0x1C, 0x1A, 0x17)); g.FillEllipse(&ink, cx - 330, cy - 330, 660.0f, 660.0f);
+        Ring(g, cx, cy, 342, Color(255, 0xB5, 0x48, 0x2C), 2);
+        Ring(g, cx, cy, 150, Color(255, 0xB5, 0x48, 0x2C), 2);
         Text(g, L"KeyLink", 56, 44, 30, FontStyleBold, Color(255, 0x1C, 0x1A, 0x17), L"Georgia");
         Text(g, L"Your iPhone is the key.", 58, 86, 13, FontStyleRegular, Color(255, 0x5C, 0x56, 0x4C));
     }
