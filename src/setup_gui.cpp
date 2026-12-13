@@ -8,6 +8,9 @@
 #include "hybrid.h"
 #include "config.h"
 #include "themes.h"
+#include <winrt/Windows.Storage.h>
+#include <winrt/Windows.System.UserProfile.h>
+#include <thread>
 #include <sddl.h>
 #include <security.h>
 #include <shlobj.h>
@@ -231,34 +234,64 @@ static std::wstring LockScreenPng() {
     CreateDirectoryW(d.c_str(), nullptr);
     return d + L"\\lockscreen.png";
 }
+// Sets the signed-in user's lock screen picture through the Windows API (what Settings ›
+// Personalization › Lock screen › Picture does). Works on Windows 10/11 Home and Pro, where the
+// PersonalizationCSP keys are ignored; the sign-in screen shows the same picture.
+static bool SetUserLockScreen(const std::wstring& png, std::wstring& err) {
+    bool ok = false;
+    std::thread t([&] { // WinRT .get() must not block the UI (STA) thread
+        try {
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            auto file = winrt::Windows::Storage::StorageFile::GetFileFromPathAsync(png).get();
+            winrt::Windows::System::UserProfile::LockScreen::SetImageFileAsync(file).get();
+            ok = true;
+        } catch (winrt::hresult_error const& e) { err = e.message().c_str(); }
+        catch (...) { err = L"unknown error"; }
+    });
+    t.join();
+    return ok;
+}
+
 static bool ApplyLockScreenTheme(int id) {
+    // a new file name per design, so Windows never shows a cached older picture
     std::wstring png = LockScreenPng();
+    png = png.substr(0, png.size() - 4) + L"-" + std::to_wstring(id) + L".png";
     int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
     if (w < 1280 || h < 720) { w = 1920; h = 1080; }
     if (w < 1920) { h = h * 1920 / w; w = 1920; } // crisp on high-DPI screens too
-    if (!theme::SavePng(id, w, h, png)) return false;
-    HKEY k = CreateKey(CSP_KEY);
-    if (!k) return false;
-    SetStr(k, L"LockScreenImagePath", png);
-    SetStr(k, L"LockScreenImageUrl", png);
-    SetDword(k, L"LockScreenImageStatus", 1);
-    RegCloseKey(k);
+    if (!theme::SavePng(id, w, h, png)) { AppLog(L"lock screen design: could not render " + png); return false; }
+
+    std::wstring err;
+    bool user = SetUserLockScreen(png, err);
+    AppLog(std::wstring(L"lock screen design: ") + theme::NAMES[id] + (user ? L" set as the lock screen picture" : L" — lock screen API failed: " + err));
+
+    // Enterprise/Education (and the screen before anyone signs in) also read the device-wide keys
+    bool csp = false;
+    if (HKEY k = CreateKey(CSP_KEY)) {
+        SetStr(k, L"LockScreenImagePath", png);
+        SetStr(k, L"LockScreenImageUrl", png);
+        SetDword(k, L"LockScreenImageStatus", 1);
+        RegCloseKey(k);
+        csp = true;
+    }
     if (HKEY c = OpenCfgWrite()) { SetDword(c, L"Theme", (DWORD)id); RegCloseKey(c); }
-    AppLog(std::wstring(L"lock screen design: ") + theme::NAMES[id]);
-    return true;
+    return user || csp;
 }
 static void RemoveLockScreenTheme() {
     HKEY k = nullptr;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, CSP_KEY, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &k) == ERROR_SUCCESS) {
         wchar_t cur[MAX_PATH] = {}; DWORD sz = sizeof(cur);
-        if (RegQueryValueExW(k, L"LockScreenImagePath", nullptr, nullptr, (BYTE*)cur, &sz) == ERROR_SUCCESS && _wcsicmp(cur, LockScreenPng().c_str()) == 0) {
+        std::wstring base = LockScreenPng(); base = base.substr(0, base.size() - 4); // ...\\lockscreen
+        if (RegQueryValueExW(k, L"LockScreenImagePath", nullptr, nullptr, (BYTE*)cur, &sz) == ERROR_SUCCESS && _wcsnicmp(cur, base.c_str(), base.size()) == 0) {
             RegDeleteValueW(k, L"LockScreenImagePath");
             RegDeleteValueW(k, L"LockScreenImageUrl");
             RegDeleteValueW(k, L"LockScreenImageStatus");
         }
         RegCloseKey(k);
     }
-    DeleteFileW(LockScreenPng().c_str());
+    std::wstring base = LockScreenPng(); base = base.substr(0, base.size() - 4);
+    DeleteFileW((base + L".png").c_str());
+    for (int i = 0; i < theme::COUNT; i++) DeleteFileW((base + L"-" + std::to_wstring(i) + L".png").c_str());
 }
 static bool InstallStep(int step) {
     static const wchar_t* names[] = { L"copy files", L"register lock screen", L"shortcuts", L"apps entry", L"lock screen design" };
