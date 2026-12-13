@@ -37,15 +37,21 @@ KeyLink adds a passwordless sign-in option to the Windows logon and lock screen.
 
 | Installer | |
 |---|---|
-| ![Setup — Welcome](docs/screenshots/installer-welcome.png) | ![Setup — Install location](docs/screenshots/installer-location.png) |
-| **Welcome** — standard Windows setup wizard | **Install location** — choose the destination folder |
+| ![Setup — Welcome](docs/screenshots/installer-welcome.png) | ![Setup — Lock screen design](docs/screenshots/installer-theme.png) |
+| **Welcome** — standard Windows setup wizard | **Choose your lock screen** — four designs |
 
 | KeyLink app | |
 |---|---|
-| ![App — Overview](docs/screenshots/app-overview.png) | ![App — Pair iPhone](docs/screenshots/app-pair-iphone.png) |
-| **Overview** — lock screen, paired iPhones, account and Bluetooth status | **Pair iPhone** — scan the `FIDO:/` code with the iPhone Camera |
+| ![App — Overview](docs/screenshots/app-overview.png) | ![App — Phones](docs/screenshots/app-phones.png) |
+| **Overview** — lock screen, phones, account, Bluetooth and Ask-the-owner status | **Phones** — up to 5 named phones, each with Remove |
+| ![App — Create password](docs/screenshots/app-create-password.png) | ![App — Lock screen design](docs/screenshots/app-lock-screen.png) |
+| **Create a Windows password** — required before pairing | **Lock screen** — switch designs at any time |
 
-**Lock screen:** Windows runs the logon screen on a secure desktop that cannot be captured by screenshot tools. A photo of the KeyLink lock screen tile will be added in `docs/screenshots/`.
+| Animated sign-in tile (four designs, three moments each) |
+|---|
+| ![Animated tile](docs/screenshots/tile-animation.png) |
+
+**Lock screen:** Windows runs the logon screen on a secure desktop that cannot be captured by screenshot tools, so the tile above is rendered by `tools/tiletest.cpp`.
 
 ---
 
@@ -60,8 +66,12 @@ KeyLink adds a passwordless sign-in option to the Windows logon and lock screen.
 - **Ask the owner (remote unlock)** — someone at the PC sends the owner a photo of a link code; the owner confirms with Face ID from anywhere.
 - **Self-healing** — switches Bluetooth and Wi-Fi back on, waits for the network after a restart, restarts a stalled Bluetooth scanner, prefers IPv4, and falls back to Ask the owner when Bluetooth is unavailable.
 - **Password fallback** — the normal Windows password/PIN sign-in always remains available under *Sign-in options*.
-- **Standard Windows installer** — install wizard, Desktop and Start-menu shortcuts, removal from *Settings › Apps*.
-- **Desktop app** — status overview, pair additional iPhones, update the Windows account, lock the PC, uninstall.
+- **Up to 5 phones** — each with its own passkey, a name you choose and the date it was added; remove any of them.
+- **Windows password built in** — accounts without a password get a *Create a Windows password* step before pairing (otherwise Windows signs in by itself at start-up); a *Change password* page updates Windows and KeyLink together.
+- **Lock screen designs** — Graphite Vault, Blueprint, Brass Dial or Paper as the sign-in background (chosen in setup or later in the app), with an **animated ring** turning around the QR code; the Windows lock picture is skipped so the QR shows straight away.
+- **Default sign-in** — KeyLink is shown first even after a password sign-in (default credential provider policy).
+- **Standard Windows installer** — install wizard, Desktop and Start-menu shortcuts, removal from *Settings › Apps*; all settings KeyLink changes are undone on uninstall.
+- **Desktop app** — status overview, phones, Windows account and password, Ask the owner on/off, lock screen design, lock the PC, uninstall.
 
 ---
 
@@ -209,7 +219,7 @@ Diagnostic log: `C:\ProgramData\KeyLink\keylink.log`
 
 1. Download or build `KeyLinkSetup.exe`.
 2. Run it and approve the administrator prompt.
-3. Follow the wizard: **Welcome → Install location → Installing → Finish**.
+3. Follow the wizard: **Welcome → Install location → Choose your lock screen → Installing → Finish**.
 4. Leave **Launch KeyLink** checked and click **Finish**.
 
 KeyLink is installed to `C:\Program Files\KeyLink` by default, with shortcuts on the Desktop and in the Start menu.
@@ -220,8 +230,9 @@ KeyLink is installed to `C:\Program Files\KeyLink` by default, with shortcuts on
 
 ### First launch
 
-1. **Windows account:** confirm the username and enter the Windows password (not the PIN). Accounts without a password can use **No password**.
-2. **Pair iPhone:** scan the QR code with the iPhone Camera, tap **Save a passkey** and confirm with Face ID. Keep Bluetooth on and the phone near the PC.
+1. **Windows account:** confirm the username and enter the Windows password (not the PIN). If the account has no password, KeyLink asks you to **create one**; it becomes the Windows password.
+2. **Pair a phone:** scan the QR code with the iPhone Camera, tap **Save a passkey** and confirm with Face ID. Keep Bluetooth on and the phone near the PC.
+3. **Name it** (e.g. "Hammad's iPhone 14 Pro"), then **Add another phone** (up to 5) or **Finish**.
 
 ### Unlocking
 
@@ -233,10 +244,21 @@ KeyLink is installed to `C:\Program Files\KeyLink` by default, with shortcuts on
 
 | Action | Where |
 |---|---|
-| See status (lock screen, paired iPhones, account, Bluetooth) | KeyLink app → **Overview** |
-| Pair another iPhone | KeyLink app → **Add iPhone** |
-| Windows password changed | KeyLink app → **Account** |
+| See status (lock screen, phones, account, Bluetooth, Ask the owner) | KeyLink app → **Overview** |
+| Add, name or remove phones (max 5) | KeyLink app → **Phones** |
+| Change the Windows password | KeyLink app → **Account** → **Change password** |
+| Windows password changed elsewhere | KeyLink app → **Account** → enter it → **Save** |
+| Change the lock screen design | KeyLink app → **Lock screen** → **Apply** |
+| Turn Ask the owner on/off | KeyLink app → **Ask the owner** |
 | Remove KeyLink | KeyLink app → **Uninstall**, or *Settings › Apps › KeyLink* |
+
+### Ask the owner (remote unlock)
+
+1. At the lock screen, tap **Try another way: ask the owner to scan**. The tile shows a link code.
+2. Send the owner a photo of it (or scan it with your phone and send the link).
+3. The owner opens it on their iPhone, checks the PC name and confirms with Face ID. The PC unlocks.
+
+This needs the owner web page (`docs/r/`) to be published with **GitHub Pages** — see *Setup still pending* below.
 
 ---
 
@@ -277,15 +299,21 @@ powershell -ExecutionPolicy Bypass -File tools\make_icon.ps1
 │   ├── hybrid.h           FIDO CTAP 2.2 hybrid transport (BLE, Noise, CTAP, CBOR)
 │   ├── tlsws.h            Schannel TLS + WebSocket client with pre-connection pool
 │   ├── setup_gui.cpp      Installer wizard + KeyLink desktop app
+│   ├── themes.h           The four lock screen background designs (GDI+)
+│   ├── tile.h             Animated sign-in tile (QR + turning ring)
 │   ├── common.h           Crypto, encoding, DPAPI, config helpers
 │   ├── qrcode.h           QR code encoder
 │   ├── config.h           Version and build settings
 │   ├── setup.rc           Resources (embedded DLL, icon)
 │   └── keylink.ico        Application icon
-├── docs/screenshots/       Images used in this README
+├── docs/                  GitHub Pages: Ask-the-owner page (r/), shared JS/CSS, README images
 ├── tools/
 │   ├── hybtest.cpp        Crypto self-tests
 │   ├── wstest.cpp         Tunnel connection timing test
+│   ├── ntfytest.cpp       Ask-the-owner transport test (ntfy.sh stream)
+│   ├── themetest.cpp      Renders the four backgrounds
+│   ├── tiletest.cpp       Renders animated tile frames
+│   ├── locktest.cpp       Sets a picture through the Windows lock screen API
 │   ├── qrtest.cpp         QR encoder scan test
 │   └── make_icon.ps1      Icon generator
 └── relay/                 Legacy web-link relay (Cloudflare Worker), optional
@@ -377,6 +405,10 @@ All components write to `C:\ProgramData\KeyLink\keylink.log`.
 This removes the credential provider, configuration, files and shortcuts. Files still loaded by the lock screen are removed at the next restart.
 
 ---
+
+## Setup still pending
+
+- **GitHub Pages is not enabled yet**, so the Ask-the-owner link currently returns 404. Enable it once: repository **Settings › Pages › Source: Deploy from a branch › Branch `main`, folder `/docs` › Save**. The page is then served at `https://hammadansar49-prog.github.io/iphone-pc-unlocker-/r/`. Pair phones again after enabling it (the passkey belongs to this domain).
 
 ## Roadmap
 
