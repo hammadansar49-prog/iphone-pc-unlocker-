@@ -7,6 +7,7 @@
 #include "qrcode.h"
 #include "hybrid.h"
 #include "config.h"
+#include "themes.h"
 #include <sddl.h>
 #include <security.h>
 #include <shlobj.h>
@@ -45,8 +46,11 @@ static const Color L_BG(255, 0xFF, 0xFF, 0xFF), L_TEXT(255, 0x11, 0x18, 0x27), L
     L_GREEN(255, 0x16, 0x8A, 0x4E), L_RED(255, 0xC2, 0x41, 0x0C);
 static COLORREF Ref(const Color& c) { return RGB(c.GetR(), c.GetG(), c.GetB()); }
 
-enum Page { I_WELCOME, I_LOCATION, I_PROGRESS, I_DONE, P_ACCOUNT, P_PAIR, P_APP, P_LINK };
-enum { ID_NEXT = 101, ID_BACK, ID_CANCEL, ID_BROWSE, ID_PATH, ID_LAUNCH, ID_USER, ID_PASS, ID_NOPASS, ID_ADD, ID_ACCT, ID_UNINST, ID_LINK, ID_LINKOFF };
+enum Page { I_WELCOME, I_LOCATION, I_PROGRESS, I_DONE, P_ACCOUNT, P_PAIR, P_APP, P_LINK, I_THEME };
+enum { ID_NEXT = 101, ID_BACK, ID_CANCEL, ID_BROWSE, ID_PATH, ID_LAUNCH, ID_USER, ID_PASS, ID_NOPASS, ID_ADD, ID_ACCT, ID_UNINST, ID_LINK, ID_LINKOFF,
+       ID_THEME0 = 140 }; // ID_THEME0 .. ID_THEME0 + theme::COUNT - 1
+static HWND g_themeBtn[4];
+static int g_theme = 0;
 #define WM_PAIRED (WM_APP + 1)
 #define WM_BT (WM_APP + 2)
 
@@ -209,10 +213,50 @@ static void SetDefaultProvider(bool on) {
     }
 }
 static bool InstallStepImpl(int step);
+
+// Lock screen design: rendered to ProgramData\KeyLink\lockscreen.png and set through the
+// PersonalizationCSP keys (Windows 10/11 Pro). The sign-in screen shows the same picture.
+static const wchar_t* CSP_KEY = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\PersonalizationCSP";
+static std::wstring LockScreenPng() {
+    wchar_t dir[MAX_PATH];
+    if (!GetEnvironmentVariableW(L"ProgramData", dir, MAX_PATH)) wcscpy_s(dir, L"C:\\ProgramData");
+    std::wstring d = std::wstring(dir) + L"\\KeyLink";
+    CreateDirectoryW(d.c_str(), nullptr);
+    return d + L"\\lockscreen.png";
+}
+static bool ApplyLockScreenTheme(int id) {
+    std::wstring png = LockScreenPng();
+    int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+    if (w < 1280 || h < 720) { w = 1920; h = 1080; }
+    if (w < 1920) { h = h * 1920 / w; w = 1920; } // crisp on high-DPI screens too
+    if (!theme::SavePng(id, w, h, png)) return false;
+    HKEY k = CreateKey(CSP_KEY);
+    if (!k) return false;
+    SetStr(k, L"LockScreenImagePath", png);
+    SetStr(k, L"LockScreenImageUrl", png);
+    SetDword(k, L"LockScreenImageStatus", 1);
+    RegCloseKey(k);
+    if (HKEY c = OpenCfgWrite()) { SetDword(c, L"Theme", (DWORD)id); RegCloseKey(c); }
+    AppLog(std::wstring(L"lock screen design: ") + theme::NAMES[id]);
+    return true;
+}
+static void RemoveLockScreenTheme() {
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, CSP_KEY, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &k) == ERROR_SUCCESS) {
+        wchar_t cur[MAX_PATH] = {}; DWORD sz = sizeof(cur);
+        if (RegQueryValueExW(k, L"LockScreenImagePath", nullptr, nullptr, (BYTE*)cur, &sz) == ERROR_SUCCESS && _wcsicmp(cur, LockScreenPng().c_str()) == 0) {
+            RegDeleteValueW(k, L"LockScreenImagePath");
+            RegDeleteValueW(k, L"LockScreenImageUrl");
+            RegDeleteValueW(k, L"LockScreenImageStatus");
+        }
+        RegCloseKey(k);
+    }
+    DeleteFileW(LockScreenPng().c_str());
+}
 static bool InstallStep(int step) {
-    static const wchar_t* names[] = { L"copy files", L"register lock screen", L"shortcuts", L"apps entry" };
+    static const wchar_t* names[] = { L"copy files", L"register lock screen", L"shortcuts", L"apps entry", L"lock screen design" };
     bool ok = InstallStepImpl(step);
-    AppLog(std::wstring(L"install step ") + names[step & 3] + (ok ? L": ok" : L": FAILED " + g_err) + L" (" + g_installDir + L")");
+    AppLog(std::wstring(L"install step ") + names[step % 5] + (ok ? L": ok" : L": FAILED " + g_err) + L" (" + g_installDir + L")");
     return ok;
 }
 static bool InstallStepImpl(int step) {
@@ -272,6 +316,9 @@ static bool InstallStepImpl(int step) {
             if (GetFileAttributesW(old) != INVALID_FILE_ATTRIBUTES && !DeleteFileW(old)) MoveFileExW(old, nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
         return true;
     }
+    case 4: // lock screen design
+        if (!ApplyLockScreenTheme(g_theme)) { g_err = L"Could not set the lock screen design (KeyLink still works)."; }
+        return true; // a design failure never blocks the install
     }
     return true;
 }
@@ -288,6 +335,7 @@ static bool Uninstall(HWND owner = nullptr) {
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, (std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + CLSID_STR).c_str());
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, QRU_REG_KEY);
     SetDefaultProvider(false);
+    RemoveLockScreenTheme();
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, UNINSTALL_KEY);
     for (const wchar_t* f : { L"\\KeyLinkCP.dll", L"\\KeyLink.exe", L"\\KeyLinkSetup.exe" }) {
         std::wstring p = dir + f;
@@ -451,7 +499,7 @@ static void CheckMark(Graphics& g, REAL cx, REAL cy, const Color& fill, const Co
 }
 
 // ---------------------------------------------------------------- installer painting (light)
-static const wchar_t* STEP_NAMES[4] = { L"Copying files", L"Registering the lock screen sign-in", L"Creating shortcuts", L"Adding KeyLink to Settings › Apps" };
+static const wchar_t* STEP_NAMES[5] = { L"Copying files", L"Registering the lock screen sign-in", L"Creating shortcuts", L"Adding KeyLink to Settings › Apps", L"Applying your lock screen design" };
 
 static void PaintInstaller(Graphics& g, REAL t) {
     SolidBrush bg(L_BG); FR(g, &bg, 0, 0, W, H);
@@ -493,15 +541,18 @@ static void PaintInstaller(Graphics& g, REAL t) {
         StrokeRound(g, L_BORDER, CX, 190, CW - 122, 40, 6);
         body(L"Space required: 1.2 MB", 246, 22);
         if (!g_err.empty()) Text(g, g_err, CX, 276, CW, 40, 13, FontStyleRegular, L_RED);
+    } else if (g_page == I_THEME) {
+        title(L"Choose your lock screen");
+        body(L"Pick a background for the Windows sign-in screen. The KeyLink QR code appears in the middle.", 92, 44);
     } else if (g_page == I_PROGRESS) {
         title(L"Installing");
         body(L"Please wait while KeyLink is being installed.", 96, 24);
         FillRound(g, L_LINE, CX, 142, CW, 10, 5);
         if (g_progress > 0.01f) FillRound(g, C_BRASS, CX, 142, std::max(10.0f, CW * g_progress), 10, 5);
-        int cur = std::min(3, g_installStep);
+        int cur = std::min(4, g_installStep);
         Text(g, g_progress >= 1 ? L"Completed" : STEP_NAMES[cur] + std::wstring(L"…"), CX, 160, CW, 20, 13, FontStyleRegular, L_MUTED);
-        for (int i = 0; i < 4; i++) {
-            REAL y = 204 + i * 32.0f;
+        for (int i = 0; i < 5; i++) {
+            REAL y = 196 + i * 30.0f;
             bool done = i < g_installStep || g_progress >= 1;
             if (done) CheckMark(g, CX + 9, y + 10, L_GREEN, L_BG);
             else { Pen p(L_BORDER, 2); DE(g, &p, CX + 1, y + 2, 16, 16); }
@@ -640,7 +691,40 @@ static void Paint(HDC hdc) {
     if (g_app) PaintApp(g, t); else PaintInstaller(g, t);
 }
 
+// Theme card: live thumbnail of the design + name; brass ring when selected.
+static void DrawThemeCard(DRAWITEMSTRUCT* d, int id) {
+    REAL w = (REAL)(d->rcItem.right - d->rcItem.left), h = (REAL)(d->rcItem.bottom - d->rcItem.top);
+    Bitmap buf((INT)w, (INT)h, PixelFormat32bppARGB);
+    {
+        Graphics g(&buf);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+        SolidBrush bg(L_BG); FR(g, &bg, 0, 0, w, h);
+        REAL tw = w - 8, th = tw * 9 / 16;
+        GraphicsState st = g.Save();
+        GraphicsPath clip; RoundPath(clip, 4, 4, tw, th, 8);
+        g.SetClip(&clip);
+        g.TranslateTransform(4, 4);
+        theme::Draw(g, id, tw, th);
+        g.ResetTransform();
+        // miniature QR tile so the preview reads like the real screen
+        REAL r = th * 0.15f, cx = 4 + tw / 2, cy = 4 + th * 0.41f;
+        SolidBrush white(Color(255, 255, 255, 255)); FE(g, &white, cx - r, cy - r, 2 * r, 2 * r);
+        SolidBrush dot(Color(255, 0x11, 0x18, 0x27));
+        for (int y = 0; y < 5; y++) for (int x = 0; x < 5; x++)
+            if ((x * 7 + y * 3) % 4 < 2) FR(g, &dot, cx - r * 0.55f + x * r * 0.22f, cy - r * 0.55f + y * r * 0.22f, r * 0.19f, r * 0.19f);
+        g.Restore(st);
+        bool sel = g_theme == id, hv = Hover(d->hwndItem);
+        StrokeRound(g, sel ? C_BRASS : hv ? L_BORDER : L_LINE, 2, 2, tw + 4, th + 4, 10, sel ? 3.0f : 1.5f);
+        Text(g, theme::NAMES[id], 4, th + 12, tw, 20, 14, FontStyleBold, L_TEXT);
+        if (sel) CheckMark(g, tw - 10, 18, C_BRASS, L_BG);
+    }
+    Graphics out(d->hDC);
+    out.DrawImage(&buf, 0, 0);
+}
+
 static void DrawButton(DRAWITEMSTRUCT* d) {
+    if (d->CtlID >= ID_THEME0 && d->CtlID < ID_THEME0 + (UINT)theme::COUNT) { DrawThemeCard(d, d->CtlID - ID_THEME0); return; }
     Graphics g(d->hDC);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
@@ -673,7 +757,7 @@ static void ShowPage(Page p) {
     g_err.clear();
     g_pageT0 = GetTickCount();
     bool inst = !g_app;
-    Show(g_back, (inst && p == I_LOCATION) || (g_app && (p == P_PAIR || p == P_ACCOUNT || p == P_LINK) && !g_cfg.user.empty()));
+    Show(g_back, (inst && (p == I_LOCATION || p == I_THEME)) || (g_app && (p == P_PAIR || p == P_ACCOUNT || p == P_LINK) && !g_cfg.user.empty()));
     Show(g_link, p == P_APP);
     Show(g_linkoff, p == P_LINK);
     if (p == P_LINK) SetWindowTextW(g_linkoff, g_cfg.linkUnlock ? L"Turn off" : L"Turn on");
@@ -681,13 +765,14 @@ static void ShowPage(Page p) {
     Show(g_browse, p == I_LOCATION);
     Show(g_path, p == I_LOCATION);
     Show(g_launch, p == I_DONE);
+    for (HWND b : g_themeBtn) Show(b, p == I_THEME);
     Show(g_user, p == P_ACCOUNT);
     Show(g_pass, p == P_ACCOUNT);
     Show(g_nopass, p == P_ACCOUNT);
     Show(g_add, p == P_APP);
     Show(g_acct, p == P_APP);
     Show(g_uninst, p == P_APP);
-    const wchar_t* next = p == I_WELCOME ? L"Next" : p == I_LOCATION ? L"Install" : p == I_PROGRESS ? L"Next" : p == I_DONE ? L"Finish"
+    const wchar_t* next = p == I_WELCOME ? L"Next" : p == I_LOCATION ? L"Next" : p == I_THEME ? L"Install" : p == I_PROGRESS ? L"Next" : p == I_DONE ? L"Finish"
                         : p == P_ACCOUNT ? L"Save" : p == P_PAIR ? L"Done" : L"Lock PC now";
     SetWindowTextW(g_next, next);
     Show(g_next, p != P_PAIR && p != P_LINK);
@@ -810,6 +895,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (!g_cancel) g_cancel = MakeButton(h, L"Cancel", ID_CANCEL, 0, 0, 1, 1);
         g_browse = MakeButton(h, L"Browse…", ID_BROWSE, CX + CW - 110, 190, 110, 40);
+        for (int i = 0; i < theme::COUNT; i++) {
+            int col = i % 2, row = i / 2, cw = (CW - 20) / 2, ch = (cw - 8) * 9 / 16 + 34;
+            g_themeBtn[i] = MakeButton(h, theme::NAMES[i], ID_THEME0 + i, CX + col * (cw + 20), 136 + row * (ch + 6), cw, ch);
+        }
         g_path = CreateWindowW(L"EDIT", g_installDir.c_str(), WS_CHILD | ES_AUTOHSCROLL | ES_READONLY, CX + 12, 201, CW - 146, 22, h, (HMENU)ID_PATH, nullptr, nullptr);
         g_launch = CreateWindowW(L"BUTTON", L"Launch KeyLink", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, CX, 196, 220, 26, h, (HMENU)ID_LAUNCH, nullptr, nullptr);
         SendMessageW(g_launch, BM_SETCHECK, BST_CHECKED, 0);
@@ -842,8 +931,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_page == I_PROGRESS) {
             // advance the progress bar; run each real install step when the bar reaches it
             float target = std::min(1.0f, (GetTickCount() - g_pageT0) / 2600.0f);
-            int stepDue = std::min(4, (int)(target * 4.0f + 0.25f));
-            while (g_installStep < stepDue && g_installStep < 4) {
+            int stepDue = std::min(5, (int)(target * 5.0f + 0.2f));
+            while (g_installStep < stepDue && g_installStep < 5) {
                 if (!InstallStep(g_installStep)) {
                     AppLog(L"install failed: " + g_err);
                     std::wstring e = g_err;
@@ -854,7 +943,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 g_installStep++;
             }
             g_progress = target;
-            if (target >= 1 && g_installStep >= 4) { g_installOk = true; ShowPage(I_DONE); }
+            if (target >= 1 && g_installStep >= 5) { g_installOk = true; ShowPage(I_DONE); }
         }
         {
             RECT r{ g_app ? SIDE + 1 : 0, 0, W, H - (g_app ? 80 : BAR) };
@@ -893,7 +982,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         switch (LOWORD(w)) {
         case ID_NEXT:
             if (g_page == I_WELCOME) ShowPage(I_LOCATION);
-            else if (g_page == I_LOCATION) { g_installStep = 0; g_progress = 0; ShowPage(I_PROGRESS); }
+            else if (g_page == I_LOCATION) ShowPage(I_THEME);
+            else if (g_page == I_THEME) { g_installStep = 0; g_progress = 0; ShowPage(I_PROGRESS); }
             else if (g_page == I_DONE) {
                 if (SendMessageW(g_launch, BM_GETCHECK, 0, 0) == BST_CHECKED)
                     ShellExecuteW(nullptr, L"open", (g_installDir + L"\\KeyLink.exe").c_str(), L"/app", nullptr, SW_SHOWNORMAL);
@@ -904,6 +994,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             break;
         case ID_BACK:
             if (g_page == I_LOCATION) ShowPage(I_WELCOME);
+            else if (g_page == I_THEME) ShowPage(I_LOCATION);
             else if (g_page == P_PAIR || g_page == P_LINK) { StopPairing(); ShowPage(P_APP); }
             else if (g_page == P_ACCOUNT) ShowPage(P_APP);
             break;
@@ -911,6 +1002,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (MessageBoxW(h, L"Are you sure you want to quit KeyLink Setup?", L"KeyLink Setup", MB_YESNO | MB_ICONQUESTION) == IDYES) DestroyWindow(h);
             break;
         case ID_BROWSE: BrowseFolder(); break;
+        case ID_THEME0: case ID_THEME0 + 1: case ID_THEME0 + 2: case ID_THEME0 + 3:
+            g_theme = LOWORD(w) - ID_THEME0;
+            for (HWND b : g_themeBtn) InvalidateRect(b, nullptr, FALSE);
+            break;
         case ID_NOPASS: AccountSave(true); break;
         case ID_ADD: StartPairing(); ShowPage(P_PAIR); break;
         case ID_ACCT: ShowPage(P_ACCOUNT); break;

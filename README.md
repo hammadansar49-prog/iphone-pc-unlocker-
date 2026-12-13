@@ -325,6 +325,12 @@ No. After scanning, the phone must broadcast a Bluetooth LE advert that the PC c
 **My brother needs my PC while I am away. Can I unlock it remotely?**
 Yes, with **Ask the owner** (on by default). On the lock screen he taps **Try another way: ask the owner to scan**, and the tile shows a different QR code. He sends you a photo of it. You open the code on your iPhone (in Photos, tap the code), confirm with Face ID, and the PC unlocks. Only passkeys paired with this PC are accepted, Face ID is required every time, and each code works once. You can turn it off in the app → **Ask the owner**.
 
+**After a restart Windows goes straight to the desktop and KeyLink never shows. Why?**
+The Windows account has no password. When a PC has a single account with an empty password, Windows signs it in automatically at start-up and never shows the sign-in screen. Set a Windows password (Settings › Accounts › Sign-in options › Password), then save it in the KeyLink app → **Account**. KeyLink adds a sign-in method; it cannot protect an account that has no password.
+
+**Can I change how the lock screen looks?**
+Yes. The installer has a **Choose your lock screen** step with four designs (Graphite Vault, Blueprint, Brass Dial, Paper). KeyLink renders the chosen design at your screen resolution and sets it as the Windows lock and sign-in background. Windows always draws the QR tile and texts in the middle, in white, so every design keeps that area dark and clear.
+
 **What if Bluetooth or Wi-Fi is switched off on the PC?**
 KeyLink switches both radios back on at the lock screen. If Bluetooth still cannot be used, the lock screen falls back to the **Ask the owner** code, which needs no Bluetooth: the owner's iPhone can scan it directly.
 
