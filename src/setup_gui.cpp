@@ -731,9 +731,6 @@ static void PaintApp(Graphics& g, REAL t) {
                         if (g_qr.get(x, y)) FR(g, &dark, qx + 8 + (x + 1) * m, qy + 8 + (y + 1) * m, m + 0.4f, m + 0.4f);
             }
         }
-        REAL sweep = (sinf(t * 2.6f) + 1) / 2;
-        Pen sl(Color(200, 0xD9, 0xA4, 0x41), 2);
-        DL(g, &sl, qx + 12, qy + 14 + sweep * (qs - 28), qx + qs - 12, qy + 14 + sweep * (qs - 28));
 
         const wchar_t* stPair[] = { L"Open the Camera app", L"Tap “Save a passkey”", L"Confirm with Face ID" };
         const wchar_t* stLink[] = { L"Open the Camera app", L"Open the KeyLink link", L"Create passkey (Face ID)" };
