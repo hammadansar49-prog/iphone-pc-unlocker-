@@ -7,6 +7,8 @@
 #include "qrcode.h"
 #include "hybrid.h"
 #include "config.h"
+#include "tile.h"
+#include <mutex>
 #include <credentialprovider.h>
 #include <ntsecapi.h>
 #include <security.h>
@@ -352,7 +354,42 @@ private:
         HMODULE self;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)&CLSID_QRUnlock, &self); // keep DLL loaded while thread runs
         _thread = CreateThread(nullptr, 0, ThreadProc, this, 0, nullptr);
-        if (!_thread) { FreeLibrary(self); Release(); }
+        if (!_thread) { FreeLibrary(self); Release(); return; }
+        // tile animation: its own thread, same lifetime rules
+        AddRef();
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)&CLSID_QRUnlock, &self);
+        HANDLE a = CreateThread(nullptr, 0, AnimProc, this, 0, nullptr);
+        if (a) CloseHandle(a); else { FreeLibrary(self); Release(); }
+    }
+
+    // New QR text for the tile (FIDO or link code); the animation thread redraws it.
+    void SetTileCode(const std::string& text) {
+        qr::Code c;
+        try { c = qr::encode(text); } catch (...) { return; }
+        { std::lock_guard<std::mutex> l(_tileMu); _tileCode = c; } // drawn by the animation thread (GDI+ lives there)
+    }
+    void RenderTileNow() {
+        qr::Code c;
+        { std::lock_guard<std::mutex> l(_tileMu); c = _tileCode; }
+        if (c.size == 0) return;
+        float angle = (float)((GetTickCount64() - _animT0) % 3600000) * 0.018f; // 18 degrees a second (one turn per 20 s)
+        HBITMAP bmp = tile::Render(c, (int)(_cfg.theme % 4), angle);
+        if (bmp) _cred->SetQr(bmp);
+    }
+    static DWORD WINAPI AnimProc(void* p) {
+        auto* self = (Provider*)p;
+        Gdiplus::GdiplusStartupInput in; ULONG_PTR tok = 0;
+        if (Gdiplus::GdiplusStartup(&tok, &in, nullptr) == Gdiplus::Ok) {
+            while (!self->_stop) {
+                if (!self->approved) self->RenderTileNow(); // ~12 frames a second
+                Sleep(80);
+            }
+            Gdiplus::GdiplusShutdown(tok);
+        }
+        self->Release();
+        HMODULE mod;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)&CLSID_QRUnlock, &mod);
+        FreeLibraryAndExitThread(mod, 0);
     }
     void StopWorker() {
         _stop = true;
@@ -430,9 +467,7 @@ private:
         wchar_t cn[MAX_COMPUTERNAME_LENGTH + 1]; DWORD cl = MAX_COMPUTERNAME_LENGTH + 1;
         GetComputerNameW(cn, &cl);
         std::string url = ToUtf8(KL_WEB_BASE) + "r/#" + sid + "~" + ToUtf8(cn);
-        HBITMAP bmp = nullptr;
-        try { bmp = RenderQr(url); } catch (...) {}
-        _cred->SetQr(bmp);
+        SetTileCode(url);
         const wchar_t* ready = bluetoothOff
             ? L"Bluetooth is off. Scan this code with the owner's iPhone, or send them a photo of it."
             : L"Send a photo of this code to the owner. They open it and confirm with Face ID.";
@@ -468,11 +503,7 @@ private:
             Bytes cdh = RandomBytes(32);
             hyb::Callbacks cb;
             cb.stop = &_sessionStop;
-            cb.showQr = [this](const std::string& qr) {
-                HBITMAP bmp = nullptr;
-                try { bmp = RenderQr(qr); } catch (...) {}
-                _cred->SetQr(bmp);
-            };
+            cb.showQr = [this](const std::string& qr) { SetTileCode(qr); };
             cb.status = [this](const std::wstring& s) { _cred->SetStatus(s); };
             cb.log = [](const std::wstring& s) { Log(s); };
             Bytes resp;
@@ -510,6 +541,9 @@ private:
     HANDLE _thread = nullptr;
     std::atomic<bool> _stop{ false }, _sessionStop{ false };
     std::atomic<int> _mode{ 0 }; // 0 = Bluetooth (FIDO hybrid), 1 = link
+    std::mutex _tileMu;
+    qr::Code _tileCode;
+    ULONGLONG _animT0 = GetTickCount64();
     friend class Credential;
 };
 

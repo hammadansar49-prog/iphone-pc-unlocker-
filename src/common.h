@@ -249,6 +249,7 @@ struct Config {
     std::vector<std::wstring> remoteKeys; // legacy web-only passkeys, "xhex:yhex"
     bool linkUnlock = true;               // "Try another way: ask the owner to scan"
     DWORD keyFormat = 0;                  // 3 = passkeys created for the shared web rpId
+    DWORD theme = 0;                      // lock screen design (tile animation style)
 };
 
 inline std::wstring RegGetStr(HKEY k, const wchar_t* name) {
@@ -285,6 +286,8 @@ inline bool LoadConfig(Config& c) {
     if (RegQueryValueExW(k, L"LinkUnlock", nullptr, &dt, (BYTE*)&dv, &ds) == ERROR_SUCCESS && dt == REG_DWORD) c.linkUnlock = dv != 0;
     ds = sizeof(dv);
     if (RegQueryValueExW(k, L"KeyFormat", nullptr, &dt, (BYTE*)&dv, &ds) == ERROR_SUCCESS && dt == REG_DWORD) c.keyFormat = dv;
+    ds = sizeof(dv);
+    if (RegQueryValueExW(k, L"Theme", nullptr, &dt, (BYTE*)&dv, &ds) == ERROR_SUCCESS && dt == REG_DWORD) c.theme = dv;
     RegCloseKey(k);
     while (!c.relayUrl.empty() && c.relayUrl.back() == L'/') c.relayUrl.pop_back();
     return !c.user.empty();
