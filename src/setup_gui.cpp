@@ -265,6 +265,18 @@ static bool ApplyLockScreenTheme(int id) {
     bool user = SetUserLockScreen(png, err);
     AppLog(std::wstring(L"lock screen design: ") + theme::NAMES[id] + (user ? L" set as the lock screen picture" : L" — lock screen API failed: " + err));
 
+    // Sign-in screen: show the picture sharp (no acrylic blur) and use it as the device's default
+    // lock/logon image, so it does not fall back to the blue Windows picture.
+    if (HKEY k = CreateKey(L"SOFTWARE\\Policies\\Microsoft\\Windows\\System")) {
+        SetDword(k, L"DisableAcrylicBackgroundOnLogon", 1);
+        SetDword(k, L"KeyLinkSetAcrylic", 1);
+        RegCloseKey(k);
+    }
+    if (HKEY k = CreateKey(L"SOFTWARE\\Policies\\Microsoft\\Windows\\Personalization")) {
+        SetStr(k, L"LockScreenImage", png);
+        SetDword(k, L"KeyLinkSetLockImage", 1);
+        RegCloseKey(k);
+    }
     // Enterprise/Education (and the screen before anyone signs in) also read the device-wide keys
     bool csp = false;
     if (HKEY k = CreateKey(CSP_KEY)) {
@@ -289,6 +301,19 @@ static void RemoveLockScreenTheme() {
         }
         RegCloseKey(k);
     }
+    // policies KeyLink set (only if the marker says KeyLink set them)
+    auto unsetIfMarked = [](const wchar_t* key, const wchar_t* marker, std::initializer_list<const wchar_t*> values) {
+        HKEY p = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, key, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &p) != ERROR_SUCCESS) return;
+        DWORD m = 0, sz = sizeof(m);
+        if (RegQueryValueExW(p, marker, nullptr, nullptr, (BYTE*)&m, &sz) == ERROR_SUCCESS && m == 1) {
+            for (auto v : values) RegDeleteValueW(p, v);
+            RegDeleteValueW(p, marker);
+        }
+        RegCloseKey(p);
+    };
+    unsetIfMarked(L"SOFTWARE\\Policies\\Microsoft\\Windows\\System", L"KeyLinkSetAcrylic", { L"DisableAcrylicBackgroundOnLogon" });
+    unsetIfMarked(L"SOFTWARE\\Policies\\Microsoft\\Windows\\Personalization", L"KeyLinkSetLockImage", { L"LockScreenImage" });
     std::wstring base = LockScreenPng(); base = base.substr(0, base.size() - 4);
     DeleteFileW((base + L".png").c_str());
     for (int i = 0; i < theme::COUNT; i++) DeleteFileW((base + L"-" + std::to_wstring(i) + L".png").c_str());
