@@ -334,6 +334,9 @@ Yes. The installer has a **Choose your lock screen** step with four designs (Gra
 **What if Bluetooth or Wi-Fi is switched off on the PC?**
 KeyLink switches both radios back on at the lock screen. If Bluetooth still cannot be used, the lock screen falls back to the **Ask the owner** code, which needs no Bluetooth: the owner's iPhone can scan it directly.
 
+**How many phones can unlock one PC?**
+Up to 5. After each pairing the app asks for a name (phones do not share their name or model with PCs, so you type it, e.g. "Hammad's iPhone 14 Pro") and offers **Add another phone**. The **Phones** page lists every phone with its name, where the passkey is stored (iCloud Keychain, Google Password Manager, …) and the date it was added, with a **Remove** button for each.
+
 **Does a single pairing cover both ways?**
 Yes. The passkey created during pairing works for the Bluetooth code and for Ask the owner.
 

@@ -689,7 +689,7 @@ inline Bytes MakeMakeCredential(const Bytes& clientDataHash, const Bytes& userId
 }
 
 // makeCredential response -> public key (x, y)
-inline bool ParseNewCredential(const Bytes& resp, Bytes& x, Bytes& y, std::wstring& err) {
+inline bool ParseNewCredential(const Bytes& resp, Bytes& x, Bytes& y, std::wstring& err, Bytes* aaguid = nullptr) {
     if (resp.empty() || resp[0] != 0) { err = L"iPhone returned error " + std::to_wstring(resp.empty() ? -1 : resp[0]); return false; }
     Cbor m;
     if (!cParse(Bytes(resp.begin() + 1, resp.end()), m) || m.t != Cbor::MAP) { err = L"Bad response"; return false; }
@@ -704,6 +704,7 @@ inline bool ParseNewCredential(const Bytes& resp, Bytes& x, Bytes& y, std::wstri
     const Cbor *cx = cose.get(-2), *cy = cose.get(-3);
     if (!cx || !cy || cx->b.size() != 32 || cy->b.size() != 32) { err = L"Unsupported key type"; return false; }
     x = cx->b; y = cy->b;
+    if (aaguid) aaguid->assign(a.begin() + 37, a.begin() + 53); // identifies the passkey provider
     return true;
 }
 
@@ -723,10 +724,11 @@ inline bool VerifyGetAssertion(const Config& cfg, const Bytes& resp, const Bytes
     msg.insert(msg.end(), clientDataHash.begin(), clientDataHash.end());
     Bytes h = Sha256(msg);
     for (const auto& k : cfg.keys) {
-        size_t c = k.find(L':');
+        std::wstring kx = KeyXY(k); // "x:y|name|type|date"
+        size_t c = kx.find(L':');
         if (c == std::wstring::npos) continue;
         Bytes x, y;
-        if (!FromHex(ToUtf8(k.substr(0, c)), x) || !FromHex(ToUtf8(k.substr(c + 1)), y)) continue;
+        if (!FromHex(ToUtf8(kx.substr(0, c)), x) || !FromHex(ToUtf8(kx.substr(c + 1)), y)) continue;
         if (EcdsaP256Verify(x, y, h, raw)) return true;
     }
     why = L"signature does not match a paired iPhone";

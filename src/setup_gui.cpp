@@ -48,10 +48,11 @@ static const Color L_BG(255, 0xFF, 0xFF, 0xFF), L_TEXT(255, 0x11, 0x18, 0x27), L
     L_GREEN(255, 0x16, 0x8A, 0x4E), L_RED(255, 0xC2, 0x41, 0x0C);
 static COLORREF Ref(const Color& c) { return RGB(c.GetR(), c.GetG(), c.GetB()); }
 
-enum Page { I_WELCOME, I_LOCATION, I_PROGRESS, I_DONE, P_ACCOUNT, P_PAIR, P_APP, P_LINK, I_THEME };
+enum Page { I_WELCOME, I_LOCATION, I_PROGRESS, I_DONE, P_ACCOUNT, P_PAIR, P_APP, P_LINK, I_THEME, P_PHONES, P_PAIRED };
 enum { ID_NEXT = 101, ID_BACK, ID_CANCEL, ID_BROWSE, ID_PATH, ID_LAUNCH, ID_USER, ID_PASS, ID_NOPASS, ID_ADD, ID_ACCT, ID_UNINST, ID_LINK, ID_LINKOFF,
        ID_THEME0 = 140 }; // ID_THEME0 .. ID_THEME0 + theme::COUNT - 1
-static HWND g_themeBtn[4], g_pass2;
+static HWND g_themeBtn[4], g_pass2, g_devName, g_more, g_del[5];
+enum { ID_DEL0 = 150, ID_MORE = 160, ID_DEVNAME = 161 };
 static bool g_needNewPass = false;
 static bool PasswordSaved();
 static void RefreshPasswordMode();
@@ -359,20 +360,66 @@ static void ReloadConfig() {
     g_fidoKeys = g_cfg.keyFormat >= 3 ? (int)g_cfg.keys.size() : 0; // older passkeys (other rpId) must be paired again
 }
 static bool PasswordSaved() { if (g_demo) return true; return ReadCfgDword(L"PasswordSet") == 1 && !g_cfg.passwordBlob.empty(); }
-static bool SaveFidoKey(const Bytes& x, const Bytes& y) {
-    Config cur;
-    LoadConfig(cur);
-    if (ReadCfgDword(L"KeyFormat") < 3) cur.keys.clear(); // passkeys from older versions used another rpId
-    cur.keys.push_back(ToWide(ToHex(x)) + L":" + ToWide(ToHex(y)));
+// ---- paired phones: "xhex:yhex|name|type|date", at most MAX_PHONES
+static const int MAX_PHONES = 5;
+struct Phone { std::wstring key, name, type, date; };
+static std::vector<Phone> Phones() {
+    std::vector<Phone> out;
+    if (g_cfg.keyFormat < 3) return out;
+    for (auto& e : g_cfg.keys) {
+        Phone p; size_t a = e.find(L'|');
+        p.key = e.substr(0, a);
+        if (a != std::wstring::npos) {
+            std::wstring rest = e.substr(a + 1);
+            size_t b = rest.find(L'|'), c = b == std::wstring::npos ? b : rest.find(L'|', b + 1);
+            p.name = rest.substr(0, b);
+            if (b != std::wstring::npos) p.type = rest.substr(b + 1, c == std::wstring::npos ? c : c - b - 1);
+            if (c != std::wstring::npos) p.date = rest.substr(c + 1);
+        }
+        if (p.name.empty()) p.name = L"Phone " + std::to_wstring(out.size() + 1);
+        out.push_back(p);
+    }
+    return out;
+}
+static bool SavePhones(const std::vector<Phone>& phones) {
     std::wstring multi;
-    for (auto& e : cur.keys) { multi += e; multi += L'\0'; }
+    for (auto& p : phones) {
+        std::wstring n = p.name; for (auto& ch : n) if (ch == L'|') ch = L'/';
+        multi += p.key + L"|" + n + L"|" + p.type + L"|" + p.date; multi += L'\0';
+    }
     multi += L'\0';
     HKEY k = OpenCfgWrite();
     if (!k) return false;
-    RegSetValueExW(k, L"Keys", 0, REG_MULTI_SZ, (const BYTE*)multi.data(), (DWORD)(multi.size() * sizeof(wchar_t)));
+    if (phones.empty()) RegDeleteValueW(k, L"Keys");
+    else RegSetValueExW(k, L"Keys", 0, REG_MULTI_SZ, (const BYTE*)multi.data(), (DWORD)(multi.size() * sizeof(wchar_t)));
     SetDword(k, L"KeyFormat", 3);
     RegCloseKey(k);
     return true;
+}
+// The passkey's AAGUID names the passkey provider (not the phone model: that is never shared).
+static std::wstring ProviderName(const Bytes& aaguid) {
+    std::string h = ToHex(aaguid);
+    if (h == "fbfc3007154e4ecc8c0b6e020557d7bd" || h == "dd4ec289e01d41c9bb8970fa845d4bf2") return L"iCloud Keychain";
+    if (h == "ea9b8d664d011d213ce4b6b48cb575d4") return L"Google Password Manager";
+    if (h == "08987058cadc4b81b6e130de50dcbe96" || h == "9ddd1817af5a4672a2b93e3dd95000a9") return L"Windows Hello";
+    if (h == "bada5566a7aa401fbd96457e6fa5beb9" || h == "b84e4048157946c0aa8da1d7b7a6f86a") return L"1Password";
+    return L"Passkey";
+}
+static int g_newPhone = -1; // index of the phone just paired (for naming)
+static bool SaveFidoKey(const Bytes& x, const Bytes& y, const Bytes& aaguid) {
+    Config cur;
+    LoadConfig(cur);
+    if (cur.keyFormat < 3) cur.keys.clear(); // passkeys from older versions used another rpId
+    Config saved = g_cfg; g_cfg = cur; g_cfg.keyFormat = 3;
+    std::vector<Phone> phones = Phones();
+    g_cfg = saved;
+    if ((int)phones.size() >= MAX_PHONES) return false;
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t date[32]; swprintf_s(date, L"%04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
+    Phone p{ ToWide(ToHex(x)) + L":" + ToWide(ToHex(y)), L"iPhone " + std::to_wstring(phones.size() + 1), ProviderName(aaguid), date };
+    phones.push_back(p);
+    g_newPhone = (int)phones.size() - 1;
+    return SavePhones(phones);
 }
 
 static DWORD WINAPI BtThread(void*) {
@@ -404,13 +451,14 @@ static DWORD WINAPI PairThread(void* p) {
             for (int i = 0; i < 30 && !*stop; i++) Sleep(100);
             continue;
         }
-        Bytes x, y;
-        if (!hyb::ParseNewCredential(resp, x, y, err)) {
+        Bytes x, y, aaguid;
+        if (!hyb::ParseNewCredential(resp, x, y, err, &aaguid)) {
             AppLog(L"pairing: " + err);
             std::lock_guard<std::mutex> l(g_mu); g_status = err;
             continue;
         }
-        bool ok = SaveFidoKey(x, y);
+        bool ok = SaveFidoKey(x, y, aaguid);
+        AppLog(L"passkey provider: " + ProviderName(aaguid) + L" (" + ToWide(ToHex(aaguid)) + L")");
         AppLog(ok ? L"iPhone paired" : L"pairing: could not save key");
         if (!*stop) PostMessageW(g_wnd, WM_PAIRED, ok ? 1 : 0, 0);
         break;
@@ -580,8 +628,8 @@ static void PaintApp(Graphics& g, REAL t) {
     KeyMark(g, 26, 22, 1);
     Text(g, L"KeyLink", 62, 26, 160, 24, 16, FontStyleBold, C_TEXT);
 
-    const wchar_t* nav[] = { L"Overview", L"Add iPhone", L"Windows account", L"Ask the owner" };
-    int sel = g_page == P_PAIR ? 1 : g_page == P_ACCOUNT ? 2 : g_page == P_LINK ? 3 : 0;
+    const wchar_t* nav[] = { L"Overview", L"Phones", L"Windows account", L"Ask the owner" };
+    int sel = (g_page == P_PAIR || g_page == P_PHONES || g_page == P_PAIRED) ? 1 : g_page == P_ACCOUNT ? 2 : g_page == P_LINK ? 3 : 0;
     for (int i = 0; i < 4; i++) {
         REAL y = 92 + i * 46.0f;
         if (i == sel) FillRound(g, C_CHIP, 16, y - 10, SIDE - 32, 40, 10);
@@ -617,6 +665,34 @@ static void PaintApp(Graphics& g, REAL t) {
             field(L"Username", 190, fu);
             field(L"Password", 272, fp);
             if (!g_err.empty()) Text(g, g_err, CX, 328, CW, 40, 13, FontStyleRegular, C_RED);
+        }
+    } else if (g_page == P_PAIRED) {
+        auto ph = Phones();
+        int n = (int)ph.size();
+        header((L"PHONE ADDED · " + std::to_wstring(n) + L" OF " + std::to_wstring(MAX_PHONES)).c_str(), L"Name this phone",
+               L"Phones don't tell PCs their name or model, so give it a name you'll recognise.");
+        bool fn = GetFocus() == g_devName;
+        Text(g, L"Phone name", CX, 168, CW, 18, 13, FontStyleBold, C_MUTED);
+        FillRound(g, C_SURF, CX, 190, CW, 44, 10);
+        StrokeRound(g, fn ? C_BRASS : C_LINE, CX, 190, CW, 44, 10, fn ? 1.6f : 1);
+        Text(g, L"For example: Hammad's iPhone 14 Pro", CX, 242, CW, 20, 12, FontStyleRegular, C_FAINT);
+        if (g_newPhone >= 0 && g_newPhone < n) {
+            CheckMark(g, CX + 9, 290, C_GREEN, C_BG);
+            Text(g, L"Passkey saved in " + ph[g_newPhone].type + L" · added " + ph[g_newPhone].date, CX + 28, 280, CW - 28, 22, 13, FontStyleRegular, C_SOFT);
+        }
+        Text(g, n < MAX_PHONES ? L"Another phone can be added now, or later from Phones."
+                               : L"This PC now has the maximum of 5 phones.", CX, 318, CW, 40, 13, FontStyleRegular, C_MUTED);
+    } else if (g_page == P_PHONES) {
+        auto ph = Phones();
+        header((L"PHONES · " + std::to_wstring(ph.size()) + L" OF " + std::to_wstring(MAX_PHONES)).c_str(), L"Paired phones",
+               L"Each phone has its own passkey and can unlock this PC. Remove a phone you no longer use.");
+        if (ph.empty()) Text(g, L"No phone is paired yet.", CX, 176, CW, 22, 14, FontStyleRegular, C_SOFT);
+        for (size_t i = 0; i < ph.size() && i < (size_t)MAX_PHONES; i++) {
+            REAL y = 168 + i * 52.0f;
+            FillRound(g, C_SURF, CX, y, CW, 46, 10);
+            StrokeRound(g, C_LINE, CX, y, CW, 46, 10);
+            Text(g, ph[i].name, CX + 16, y + 5, CW - 140, 20, 14, FontStyleBold, C_TEXT);
+            Text(g, ph[i].type + (ph[i].date.empty() ? L"" : L" · added " + ph[i].date), CX + 16, y + 25, CW - 140, 18, 12, FontStyleRegular, C_FAINT);
         }
     } else if (g_page == P_LINK) {
         bool on = g_cfg.linkUnlock;
@@ -747,7 +823,8 @@ static void DrawButton(DRAWITEMSTRUCT* d) {
     REAL w = (REAL)(d->rcItem.right - d->rcItem.left), h = (REAL)(d->rcItem.bottom - d->rcItem.top);
     bool pressed = (d->itemState & ODS_SELECTED) != 0, disabled = (d->itemState & ODS_DISABLED) != 0, hv = Hover(d->hwndItem) && !disabled;
     wchar_t label[64]; GetWindowTextW(d->hwndItem, label, 64);
-    Color parent = g_app ? (d->CtlID == ID_UNINST ? C_SIDE : C_BG) : (d->CtlID == ID_BROWSE ? L_BG : L_BAR);
+    bool onCard = d->CtlID >= ID_DEL0 && d->CtlID < ID_DEL0 + 5;
+    Color parent = g_app ? (d->CtlID == ID_UNINST || d->CtlID == ID_LINK ? C_SIDE : onCard ? C_SURF : C_BG) : (d->CtlID == ID_BROWSE ? L_BG : L_BAR);
     SolidBrush bg(parent); FR(g, &bg, 0.0f, 0.0f, w, h);
     REAL r = g_app ? 10.0f : 6.0f;
     if (d->CtlID == ID_NEXT) {
@@ -773,7 +850,12 @@ static void ShowPage(Page p) {
     g_err.clear();
     g_pageT0 = GetTickCount();
     bool inst = !g_app;
-    Show(g_back, (inst && (p == I_LOCATION || p == I_THEME)) || (g_app && (p == P_PAIR || p == P_ACCOUNT || p == P_LINK) && !g_cfg.user.empty()));
+    Show(g_back, (inst && (p == I_LOCATION || p == I_THEME)) || (g_app && (p == P_PAIR || p == P_ACCOUNT || p == P_LINK || p == P_PHONES) && !g_cfg.user.empty()));
+    int phoneCount = (int)Phones().size();
+    Show(g_devName, p == P_PAIRED);
+    Show(g_more, (p == P_PAIRED || p == P_PHONES) && phoneCount < MAX_PHONES);
+    SetWindowTextW(g_more, p == P_PHONES ? (phoneCount ? L"Add another phone" : L"Add a phone") : L"Add another phone");
+    for (int i = 0; i < MAX_PHONES; i++) Show(g_del[i], p == P_PHONES && i < phoneCount);
     Show(g_link, p == P_APP);
     Show(g_linkoff, p == P_LINK);
     if (p == P_LINK) SetWindowTextW(g_linkoff, g_cfg.linkUnlock ? L"Turn off" : L"Turn on");
@@ -790,12 +872,22 @@ static void ShowPage(Page p) {
     Show(g_acct, p == P_APP);
     Show(g_uninst, p == P_APP);
     const wchar_t* next = p == I_WELCOME ? L"Next" : p == I_LOCATION ? L"Next" : p == I_THEME ? L"Install" : p == I_PROGRESS ? L"Next" : p == I_DONE ? L"Finish"
-                        : p == P_ACCOUNT ? L"Save" : p == P_PAIR ? L"Done" : L"Lock PC now";
+                        : p == P_ACCOUNT ? L"Save" : p == P_PAIR ? L"Done" : p == P_PAIRED ? L"Finish" : L"Lock PC now";
     SetWindowTextW(g_next, next);
-    Show(g_next, p != P_PAIR && p != P_LINK);
+    Show(g_next, p != P_PAIR && p != P_LINK && p != P_PHONES);
+    if (g_app) { // Back sits next to the main button, or takes its place when there is none
+        bool nextShown = p != P_PAIR && p != P_LINK && p != P_PHONES;
+        SetWindowPos(g_back, nullptr, nextShown ? W - 44 - 150 - 12 - 110 : W - 44 - 110, H - 68, 110, 44, SWP_NOZORDER | SWP_NOSIZE);
+    }
     EnableWindow(g_next, p != I_PROGRESS);
     EnableWindow(g_cancel, p != I_PROGRESS);
     if (p == P_ACCOUNT) SetFocus(g_pass);
+    if (p == P_PAIRED) {
+        auto ph = Phones();
+        if (g_newPhone >= 0 && g_newPhone < (int)ph.size()) SetWindowTextW(g_devName, ph[g_newPhone].name.c_str());
+        SetFocus(g_devName);
+        SendMessageW(g_devName, EM_SETSEL, 0, -1);
+    }
     InvalidateRect(g_wnd, nullptr, FALSE);
     InvalidateRect(g_next, nullptr, FALSE);
     if (p == P_ACCOUNT) RefreshPasswordMode();
@@ -853,6 +945,20 @@ static void RefreshPasswordMode() {
     ShowWindow(g_pass2, g_needNewPass && g_page == P_ACCOUNT ? SW_SHOW : SW_HIDE);
     SetWindowTextW(g_next, g_needNewPass ? L"Set password" : L"Save");
     InvalidateRect(g_wnd, nullptr, FALSE);
+}
+
+static void SaveNewPhoneName() {
+    auto ph = Phones();
+    if (g_newPhone < 0 || g_newPhone >= (int)ph.size()) return;
+    wchar_t nb[64] = {};
+    GetWindowTextW(g_devName, nb, 64);
+    std::wstring n = nb;
+    while (!n.empty() && n.back() == L' ') n.pop_back();
+    if (n.empty() || n == ph[g_newPhone].name) return;
+    AppLog(L"phone named: " + n);
+    ph[g_newPhone].name = n;
+    SavePhones(ph);
+    ReloadConfig();
 }
 
 static void AccountSave(bool) {
@@ -956,7 +1062,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_launch = CreateWindowW(L"BUTTON", L"Launch KeyLink", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, CX, 196, 220, 26, h, (HMENU)ID_LAUNCH, nullptr, nullptr);
         SendMessageW(g_launch, BM_SETCHECK, BST_CHECKED, 0);
         g_nopass = MakeButton(h, L"No password", ID_NOPASS, CX, H - 68, 150, 44);
-        g_add = MakeButton(h, L"Add iPhone", ID_ADD, CX, H - 68, 130, 44);
+        g_add = MakeButton(h, L"Phones", ID_ADD, CX, H - 68, 130, 44);
+        g_more = MakeButton(h, L"Add another phone", ID_MORE, CX, H - 68, 190, 44);
+        for (int i = 0; i < 5; i++) g_del[i] = MakeButton(h, L"Remove", ID_DEL0 + i, CX + CW - 104, 175 + i * 52, 90, 32);
+        g_devName = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, CX + 14, 201, CW - 28, 24, h, (HMENU)(INT_PTR)ID_DEVNAME, nullptr, nullptr);
+        SendMessageW(g_devName, EM_LIMITTEXT, 40, 0);
+        SendMessageW(g_devName, WM_SETFONT, (WPARAM)CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"), TRUE);
         g_acct = MakeButton(h, L"Account", ID_ACCT, CX + 142, H - 68, 110, 44);
         g_uninst = MakeButton(h, L"Uninstall", ID_UNINST, 24, H - 112, SIDE - 48, 40);
         g_link = MakeButton(h, L"Ask the owner", ID_LINK, 24, H - 162, SIDE - 48, 40);
@@ -1047,12 +1158,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 DestroyWindow(h);
             }
             else if (g_page == P_ACCOUNT) AccountSave(false);
+            else if (g_page == P_PAIRED) { SaveNewPhoneName(); ShowPage(P_APP); }
             else if (g_page == P_APP) LockWorkStation();
             break;
         case ID_BACK:
             if (g_page == I_LOCATION) ShowPage(I_WELCOME);
             else if (g_page == I_THEME) ShowPage(I_LOCATION);
-            else if (g_page == P_PAIR || g_page == P_LINK) { StopPairing(); ShowPage(P_APP); }
+            else if (g_page == P_PAIR) { StopPairing(); ShowPage(Phones().empty() ? P_APP : P_PHONES); }
+            else if (g_page == P_LINK || g_page == P_PHONES) { StopPairing(); ShowPage(P_APP); }
             else if (g_page == P_ACCOUNT) ShowPage(P_APP);
             break;
         case ID_CANCEL:
@@ -1064,7 +1177,23 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             for (HWND b : g_themeBtn) InvalidateRect(b, nullptr, FALSE);
             break;
         case ID_NOPASS: AccountSave(true); break;
-        case ID_ADD: if (!PasswordSaved()) { ShowPage(P_ACCOUNT); break; } StartPairing(); ShowPage(P_PAIR); break;
+        case ID_ADD: if (!PasswordSaved()) { ShowPage(P_ACCOUNT); break; } ShowPage(P_PHONES); break;
+        case ID_MORE:
+            if (g_page == P_PAIRED) SaveNewPhoneName();
+            if ((int)Phones().size() >= MAX_PHONES) { MessageBoxW(h, L"This PC already has 5 phones. Remove one first.", L"KeyLink", MB_ICONINFORMATION); break; }
+            StartPairing(); ShowPage(P_PAIR); break;
+        case ID_DEL0: case ID_DEL0 + 1: case ID_DEL0 + 2: case ID_DEL0 + 3: case ID_DEL0 + 4: {
+            auto ph = Phones();
+            size_t i = LOWORD(w) - ID_DEL0;
+            if (i >= ph.size()) break;
+            std::wstring q = L"Remove \u201c" + ph[i].name + L"\u201d?\n\nThis phone will no longer unlock this PC.";
+            if (ph.size() == 1) q += L"\nIt is the last phone: the KeyLink sign-in stays hidden until you pair a phone again.";
+            if (MessageBoxW(h, q.c_str(), L"KeyLink", MB_YESNO | MB_ICONQUESTION) != IDYES) break;
+            AppLog(L"phone removed: " + ph[i].name);
+            ph.erase(ph.begin() + i);
+            SavePhones(ph); ReloadConfig(); ShowPage(P_PHONES);
+            break;
+        }
         case ID_ACCT: ShowPage(P_ACCOUNT); break;
         case ID_LINK: ShowPage(P_LINK); break;
         case ID_LINKOFF: {
@@ -1083,10 +1212,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_PAIRED:
         StopPairing();
         ReloadConfig();
-        if (!w) MessageBoxW(h, L"The passkey was created but could not be saved on this PC.", L"KeyLink", MB_ICONERROR);
-        else if (l == 1) MessageBoxW(h, L"Link unlock is on.\n\nOn the lock screen choose “Use a link instead” to show a link code. "
-                                        L"Scan it yourself, or have someone send you a photo of it.", L"KeyLink", MB_ICONINFORMATION);
-        ShowPage(P_APP);
+        if (!w) {
+            MessageBoxW(h, (int)Phones().size() >= MAX_PHONES ? L"This PC already has 5 phones. Remove one in Phones first."
+                                                              : L"The passkey was created but could not be saved on this PC.", L"KeyLink", MB_ICONERROR);
+            ShowPage(P_PHONES);
+        } else ShowPage(P_PAIRED);
         return 0;
     case WM_CLOSE:
         if (g_page == I_PROGRESS) return 0;
@@ -1130,7 +1260,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     if (g_demo) {
         g_app = true;
         g_cfg.user = L"Alex"; g_cfg.domain = L"WORKSTATION"; g_cfg.passwordBlob = Bytes(1, 1);
-        g_fidoKeys = 1;
+        g_fidoKeys = 3; g_cfg.keyFormat = 3;
+        g_cfg.keys = { L"00:00|Alex's iPhone 14 Pro|iCloud Keychain|2026-12-13", L"00:00|Sara's iPhone 13|iCloud Keychain|2026-12-13", L"00:00|Work Pixel 8|Google Password Manager|2026-12-12" };
     }
 
     SetProcessDPIAware();

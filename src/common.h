@@ -298,6 +298,9 @@ inline std::string HostOf(const std::wstring& url) {
     return ToUtf8(host);
 }
 
+// A stored passkey entry is "xhex:yhex" optionally followed by "|name|type|date".
+inline std::wstring KeyXY(const std::wstring& k) { return k.substr(0, k.find(L'|')); }
+
 // ---------------- web passkey (link / remote unlock) ----------------
 // payload: "<authenticatorData>.<clientDataJSON>.<DER signature>" (base64url), posted by the KeyLink web page.
 inline bool VerifyWebAssertion(const std::vector<std::wstring>& keys, const std::string& payload, const std::string& challenge,
@@ -318,10 +321,11 @@ inline bool VerifyWebAssertion(const std::vector<std::wstring>& keys, const std:
     msg.insert(msg.end(), cdHash.begin(), cdHash.end());
     Bytes h = Sha256(msg);
     for (const auto& k : keys) {
-        size_t c = k.find(L':');
+        std::wstring kx = KeyXY(k); // "x:y|name|type|date"
+        size_t c = kx.find(L':');
         if (c == std::wstring::npos) continue;
         Bytes x, y;
-        if (!FromHex(ToUtf8(k.substr(0, c)), x) || !FromHex(ToUtf8(k.substr(c + 1)), y)) continue;
+        if (!FromHex(ToUtf8(kx.substr(0, c)), x) || !FromHex(ToUtf8(kx.substr(c + 1)), y)) continue;
         if (EcdsaP256Verify(x, y, h, raw)) return true;
     }
     why = L"signature does not match a paired iPhone";
@@ -353,10 +357,11 @@ inline bool VerifyAssertion(const Config& cfg, const std::string& resp, const st
     Bytes h = Sha256(msg);
 
     for (const auto& k : cfg.keys) {
-        size_t c = k.find(L':');
+        std::wstring kx = KeyXY(k); // "x:y|name|type|date"
+        size_t c = kx.find(L':');
         if (c == std::wstring::npos) continue;
         Bytes x, y;
-        if (!FromHex(ToUtf8(k.substr(0, c)), x) || !FromHex(ToUtf8(k.substr(c + 1)), y)) continue;
+        if (!FromHex(ToUtf8(kx.substr(0, c)), x) || !FromHex(ToUtf8(kx.substr(c + 1)), y)) continue;
         if (EcdsaP256Verify(x, y, h, raw)) return true;
     }
     return false;
