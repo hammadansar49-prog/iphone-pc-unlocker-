@@ -16,6 +16,8 @@
 #include <gdiplus.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <lm.h>
+#pragma comment(lib, "netapi32.lib")
 #include <atomic>
 #include <mutex>
 #include <cmath>
@@ -49,7 +51,10 @@ static COLORREF Ref(const Color& c) { return RGB(c.GetR(), c.GetG(), c.GetB()); 
 enum Page { I_WELCOME, I_LOCATION, I_PROGRESS, I_DONE, P_ACCOUNT, P_PAIR, P_APP, P_LINK, I_THEME };
 enum { ID_NEXT = 101, ID_BACK, ID_CANCEL, ID_BROWSE, ID_PATH, ID_LAUNCH, ID_USER, ID_PASS, ID_NOPASS, ID_ADD, ID_ACCT, ID_UNINST, ID_LINK, ID_LINKOFF,
        ID_THEME0 = 140 }; // ID_THEME0 .. ID_THEME0 + theme::COUNT - 1
-static HWND g_themeBtn[4];
+static HWND g_themeBtn[4], g_pass2;
+static bool g_needNewPass = false;
+static bool PasswordSaved();
+static void RefreshPasswordMode();
 static int g_theme = 0;
 #define WM_PAIRED (WM_APP + 1)
 #define WM_BT (WM_APP + 2)
@@ -353,6 +358,7 @@ static void ReloadConfig() {
     LoadConfig(g_cfg);
     g_fidoKeys = g_cfg.keyFormat >= 3 ? (int)g_cfg.keys.size() : 0; // older passkeys (other rpId) must be paired again
 }
+static bool PasswordSaved() { if (g_demo) return true; return ReadCfgDword(L"PasswordSet") == 1 && !g_cfg.passwordBlob.empty(); }
 static bool SaveFidoKey(const Bytes& x, const Bytes& y) {
     Config cur;
     LoadConfig(cur);
@@ -591,17 +597,27 @@ static void PaintApp(Graphics& g, REAL t) {
     };
 
     if (g_page == P_ACCOUNT) {
-        bool first = g_cfg.user.empty();
-        header(first ? L"STEP 1 OF 2" : L"WINDOWS ACCOUNT", L"Your Windows account",
-               L"After Face ID, KeyLink signs you in with this account. Use your Windows password, not the PIN.");
-        Text(g, L"Username", CX, 168, CW, 18, 13, FontStyleBold, C_MUTED);
-        bool fu = GetFocus() == g_user, fp = GetFocus() == g_pass;
-        FillRound(g, C_SURF, CX, 190, CW, 44, 10);
-        StrokeRound(g, fu ? C_BRASS : C_LINE, CX, 190, CW, 44, 10, fu ? 1.6f : 1);
-        Text(g, L"Password", CX, 250, CW, 18, 13, FontStyleBold, C_MUTED);
-        FillRound(g, C_SURF, CX, 272, CW, 44, 10);
-        StrokeRound(g, fp ? C_BRASS : C_LINE, CX, 272, CW, 44, 10, fp ? 1.6f : 1);
-        if (!g_err.empty()) Text(g, g_err, CX, 328, CW, 40, 13, FontStyleRegular, C_RED);
+        bool first = !PasswordSaved();
+        bool fu = GetFocus() == g_user, fp = GetFocus() == g_pass, fp2 = GetFocus() == g_pass2;
+        auto field = [&](const wchar_t* label, REAL y, bool focus) {
+            Text(g, label, CX, y - 22, CW, 18, 13, FontStyleBold, C_MUTED);
+            FillRound(g, C_SURF, CX, y, CW, 44, 10);
+            StrokeRound(g, focus ? C_BRASS : C_LINE, CX, y, CW, 44, 10, focus ? 1.6f : 1);
+        };
+        if (g_needNewPass) {
+            header(first ? L"STEP 1 OF 2 · WINDOWS PASSWORD" : L"WINDOWS PASSWORD", L"Create a Windows password",
+                   L"This account has no password, so Windows signs in by itself. Set one — it becomes your Windows password.");
+            field(L"Username", 180, fu);
+            field(L"New Windows password", 252, fp);
+            field(L"Confirm password", 324, fp2);
+            if (!g_err.empty()) Text(g, g_err, CX, 374, CW, 40, 13, FontStyleRegular, C_RED);
+        } else {
+            header(first ? L"STEP 1 OF 2" : L"WINDOWS ACCOUNT", L"Your Windows account",
+                   L"After Face ID, KeyLink signs you in with this account. Use your Windows password, not the PIN.");
+            field(L"Username", 190, fu);
+            field(L"Password", 272, fp);
+            if (!g_err.empty()) Text(g, g_err, CX, 328, CW, 40, 13, FontStyleRegular, C_RED);
+        }
     } else if (g_page == P_LINK) {
         bool on = g_cfg.linkUnlock;
         header(on ? L"ASK THE OWNER · ON" : L"ASK THE OWNER · OFF", L"Unlock when you are not there",
@@ -768,7 +784,8 @@ static void ShowPage(Page p) {
     for (HWND b : g_themeBtn) Show(b, p == I_THEME);
     Show(g_user, p == P_ACCOUNT);
     Show(g_pass, p == P_ACCOUNT);
-    Show(g_nopass, p == P_ACCOUNT);
+    Show(g_nopass, false); // a real Windows password is required
+    Show(g_pass2, false);
     Show(g_add, p == P_APP);
     Show(g_acct, p == P_APP);
     Show(g_uninst, p == P_APP);
@@ -781,6 +798,7 @@ static void ShowPage(Page p) {
     if (p == P_ACCOUNT) SetFocus(g_pass);
     InvalidateRect(g_wnd, nullptr, FALSE);
     InvalidateRect(g_next, nullptr, FALSE);
+    if (p == P_ACCOUNT) RefreshPasswordMode();
 }
 
 static void BrowseFolder() {
@@ -808,40 +826,73 @@ static void BrowseFolder() {
     dlg->Release();
 }
 
-static void AccountSave(bool noPassword) {
-    wchar_t ub[512] = {}, pb[512] = {};
-    GetWindowTextW(g_user, ub, 512);
-    if (!noPassword) GetWindowTextW(g_pass, pb, 512);
-    std::wstring full = ub, pass = pb;
-    SecureZeroMemory(pb, sizeof(pb));
-    std::wstring domain, user;
+static void SplitUser(const std::wstring& full, std::wstring& user, std::wstring& domain) {
     size_t bs = full.find(L'\\');
-    if (bs != std::wstring::npos) { domain = full.substr(0, bs); user = full.substr(bs + 1); }
-    else {
-        user = full;
-        wchar_t cn[MAX_COMPUTERNAME_LENGTH + 1]; DWORD cl = MAX_COMPUTERNAME_LENGTH + 1;
-        GetComputerNameW(cn, &cl); domain = cn;
-    }
-    if (user.empty()) { g_err = L"Enter your username."; InvalidateRect(g_wnd, nullptr, FALSE); return; }
-    if (pass.empty() && !noPassword) {
-        g_err = L"Enter your password. If this account has no password, press “No password”.";
-        InvalidateRect(g_wnd, nullptr, FALSE);
-        return;
-    }
-    SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    if (bs != std::wstring::npos) { domain = full.substr(0, bs); user = full.substr(bs + 1); return; }
+    user = full;
+    wchar_t cn[MAX_COMPUTERNAME_LENGTH + 1]; DWORD cl = MAX_COMPUTERNAME_LENGTH + 1;
+    GetComputerNameW(cn, &cl); domain = cn;
+}
+// True when the Windows account signs in with an empty password (then Windows signs it in
+// automatically at start-up and the KeyLink sign-in screen never appears).
+static bool IsBlankPassword(const std::wstring& user, const std::wstring& domain) {
     HANDLE tok = nullptr;
-    if (LogonUserW(user.c_str(), domain.c_str(), pass.c_str(), LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, &tok)) {
-        CloseHandle(tok);
-    } else if (!(pass.empty() && GetLastError() == ERROR_ACCOUNT_RESTRICTION)) {
+    if (LogonUserW(user.c_str(), domain.c_str(), L"", LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, &tok)) { CloseHandle(tok); return true; }
+    return GetLastError() == ERROR_ACCOUNT_RESTRICTION; // "blank passwords are limited to console logon"
+}
+static void RefreshPasswordMode() {
+    wchar_t ub[512] = {};
+    GetWindowTextW(g_user, ub, 512);
+    std::wstring user, domain;
+    SplitUser(ub, user, domain);
+    g_needNewPass = !user.empty() && IsBlankPassword(user, domain);
+    // lay out the fields for "enter password" or "create password + confirm"
+    SetWindowPos(g_user, nullptr, CX + 14, g_needNewPass ? 191 : 201, CW - 28, 24, SWP_NOZORDER);
+    SetWindowPos(g_pass, nullptr, CX + 14, g_needNewPass ? 263 : 283, CW - 28, 24, SWP_NOZORDER);
+    SetWindowPos(g_pass2, nullptr, CX + 14, 335, CW - 28, 24, SWP_NOZORDER);
+    ShowWindow(g_pass2, g_needNewPass && g_page == P_ACCOUNT ? SW_SHOW : SW_HIDE);
+    SetWindowTextW(g_next, g_needNewPass ? L"Set password" : L"Save");
+    InvalidateRect(g_wnd, nullptr, FALSE);
+}
+
+static void AccountSave(bool) {
+    wchar_t ub[512] = {}, pb[512] = {}, pb2[512] = {};
+    GetWindowTextW(g_user, ub, 512);
+    GetWindowTextW(g_pass, pb, 512);
+    GetWindowTextW(g_pass2, pb2, 512);
+    std::wstring full = ub, pass = pb;
+    bool match = wcscmp(pb, pb2) == 0;
+    SecureZeroMemory(pb, sizeof(pb)); SecureZeroMemory(pb2, sizeof(pb2));
+    std::wstring domain, user;
+    SplitUser(full, user, domain);
+    auto fail = [&](const std::wstring& m) {
         if (!pass.empty()) SecureZeroMemory(&pass[0], pass.size() * sizeof(wchar_t));
-        g_err = noPassword ? L"This account has a password. Enter it above and press Save."
-                           : L"That username or password is not correct. Use your Windows password, not the PIN.";
-        InvalidateRect(g_wnd, nullptr, FALSE);
-        return;
+        g_err = m; InvalidateRect(g_wnd, nullptr, FALSE);
+    };
+    if (user.empty()) return fail(L"Enter your username.");
+    SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    if (IsBlankPassword(user, domain)) {
+        // No Windows password yet: KeyLink needs one, so create it here.
+        if (pass.size() < 4) return fail(L"Choose a password with at least 4 characters.");
+        if (!match) return fail(L"The two passwords do not match.");
+        USER_INFO_1003 ui{ (LPWSTR)pass.c_str() };
+        NET_API_STATUS st = NetUserSetInfo(nullptr, user.c_str(), 1003, (LPBYTE)&ui, nullptr);
+        if (st != NERR_Success) {
+            AppLog(L"set Windows password failed: " + std::to_wstring(st));
+            return fail(st == NERR_PasswordTooShort ? L"Windows rejected this password: it does not meet the password rules on this PC."
+                       : st == NERR_UserNotFound ? L"This is not a local account. Set the password in Settings › Accounts, then try again."
+                       : L"Could not set the Windows password (error " + std::to_wstring(st) + L"). Set it in Settings › Accounts › Sign-in options.");
+        }
+        AppLog(L"Windows password set for " + domain + L"\\" + user);
+        g_needNewPass = false;
     }
+    if (pass.empty()) return fail(L"Enter your Windows password (not the PIN).");
+    HANDLE tok = nullptr;
+    if (!LogonUserW(user.c_str(), domain.c_str(), pass.c_str(), LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, &tok))
+        return fail(L"That username or password is not correct. Use your Windows password, not the PIN.");
+    CloseHandle(tok);
     Bytes plain((const uint8_t*)pass.data(), (const uint8_t*)pass.data() + pass.size() * sizeof(wchar_t)), blob;
-    if (!pass.empty()) SecureZeroMemory(&pass[0], pass.size() * sizeof(wchar_t));
-    if (plain.empty()) plain.assign(2, 0); // blank password: a single NUL (DPAPI needs data)
+    SecureZeroMemory(&pass[0], pass.size() * sizeof(wchar_t));
     bool ok = DpapiProtect(plain, blob);
     SecureZeroMemory(plain.data(), plain.size());
     HKEY k = ok ? OpenCfgWrite() : nullptr;
@@ -849,8 +900,10 @@ static void AccountSave(bool noPassword) {
     SetStr(k, L"User", user);
     SetStr(k, L"Domain", domain);
     RegSetValueExW(k, L"Password", 0, REG_BINARY, blob.data(), (DWORD)blob.size());
+    SetDword(k, L"PasswordSet", 1); // pairing is only offered once a real password is saved
     RegCloseKey(k);
     SetWindowTextW(g_pass, L"");
+    SetWindowTextW(g_pass2, L"");
     AppLog(L"account saved for " + domain + L"\\" + user);
     ReloadConfig();
     if (g_fidoKeys == 0) { StartPairing(); ShowPage(P_PAIR); }
@@ -912,6 +965,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         std::wstring def = GetUserNameExW(NameSamCompatible, sam, &sl) ? sam : L"";
         g_user = CreateWindowW(L"EDIT", def.c_str(), WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, CX + 14, 201, CW - 28, 24, h, (HMENU)ID_USER, nullptr, nullptr);
         g_pass = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD, CX + 14, 283, CW - 28, 24, h, (HMENU)ID_PASS, nullptr, nullptr);
+        g_pass2 = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD, CX + 14, 335, CW - 28, 24, h, (HMENU)(INT_PTR)(ID_PASS + 100), nullptr, nullptr);
+        SendMessageW(g_pass2, WM_SETFONT, (WPARAM)CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"), TRUE);
+        SendMessageW(g_pass2, EM_SETPASSWORDCHAR, L'\x25CF', 0);
         for (HWND c : { g_path, g_launch, g_user, g_pass }) SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE);
         SendMessageW(g_user, WM_SETFONT, (WPARAM)CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"), TRUE);
         SendMessageW(g_pass, WM_SETFONT, (WPARAM)CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"), TRUE);
@@ -919,7 +975,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         SetTimer(h, 1, 33, nullptr);
         if (g_app) {
             CloseHandle(CreateThread(nullptr, 0, BtThread, nullptr, 0, nullptr));
-            if (g_cfg.user.empty()) ShowPage(P_ACCOUNT);
+            if (!PasswordSaved()) ShowPage(P_ACCOUNT); // a Windows password comes first, pairing after
             else if (g_fidoKeys == 0) { StartPairing(); ShowPage(P_PAIR); }
             else ShowPage(P_APP);
         } else {
@@ -978,6 +1034,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_DRAWITEM: DrawButton((DRAWITEMSTRUCT*)l); return TRUE;
     case WM_COMMAND:
+        if (HIWORD(w) == EN_KILLFOCUS && (HWND)l == g_user && g_page == P_ACCOUNT) RefreshPasswordMode();
         if (HIWORD(w) == EN_SETFOCUS || HIWORD(w) == EN_KILLFOCUS) { InvalidateRect(h, nullptr, FALSE); return 0; }
         switch (LOWORD(w)) {
         case ID_NEXT:
@@ -1007,7 +1064,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             for (HWND b : g_themeBtn) InvalidateRect(b, nullptr, FALSE);
             break;
         case ID_NOPASS: AccountSave(true); break;
-        case ID_ADD: StartPairing(); ShowPage(P_PAIR); break;
+        case ID_ADD: if (!PasswordSaved()) { ShowPage(P_ACCOUNT); break; } StartPairing(); ShowPage(P_PAIR); break;
         case ID_ACCT: ShowPage(P_ACCOUNT); break;
         case ID_LINK: ShowPage(P_LINK); break;
         case ID_LINKOFF: {
