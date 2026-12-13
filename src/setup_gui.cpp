@@ -48,11 +48,12 @@ static const Color L_BG(255, 0xFF, 0xFF, 0xFF), L_TEXT(255, 0x11, 0x18, 0x27), L
     L_GREEN(255, 0x16, 0x8A, 0x4E), L_RED(255, 0xC2, 0x41, 0x0C);
 static COLORREF Ref(const Color& c) { return RGB(c.GetR(), c.GetG(), c.GetB()); }
 
-enum Page { I_WELCOME, I_LOCATION, I_PROGRESS, I_DONE, P_ACCOUNT, P_PAIR, P_APP, P_LINK, I_THEME, P_PHONES, P_PAIRED };
+enum Page { I_WELCOME, I_LOCATION, I_PROGRESS, I_DONE, P_ACCOUNT, P_PAIR, P_APP, P_LINK, I_THEME, P_PHONES, P_PAIRED, P_CHANGEPW, P_LOOK };
 enum { ID_NEXT = 101, ID_BACK, ID_CANCEL, ID_BROWSE, ID_PATH, ID_LAUNCH, ID_USER, ID_PASS, ID_NOPASS, ID_ADD, ID_ACCT, ID_UNINST, ID_LINK, ID_LINKOFF,
        ID_THEME0 = 140 }; // ID_THEME0 .. ID_THEME0 + theme::COUNT - 1
 static HWND g_themeBtn[4], g_pass2, g_devName, g_more, g_del[5];
-enum { ID_DEL0 = 150, ID_MORE = 160, ID_DEVNAME = 161 };
+enum { ID_DEL0 = 150, ID_MORE = 160, ID_DEVNAME = 161, ID_CHPW = 162, ID_LOOK = 163 };
+static HWND g_pass3, g_chpw, g_look;
 static bool g_needNewPass = false;
 static bool PasswordSaved();
 static void RefreshPasswordMode();
@@ -363,10 +364,12 @@ static bool PasswordSaved() { if (g_demo) return true; return ReadCfgDword(L"Pas
 // ---- paired phones: "xhex:yhex|name|type|date", at most MAX_PHONES
 static const int MAX_PHONES = 5;
 struct Phone { std::wstring key, name, type, date; };
-static std::vector<Phone> Phones() {
+static std::vector<Phone> PhonesOf(const Config& cfg);
+static std::vector<Phone> Phones() { return PhonesOf(g_cfg); }
+static std::vector<Phone> PhonesOf(const Config& cfg) {
     std::vector<Phone> out;
-    if (g_cfg.keyFormat < 3) return out;
-    for (auto& e : g_cfg.keys) {
+    if (cfg.keyFormat < 3) return out;
+    for (auto& e : cfg.keys) {
         Phone p; size_t a = e.find(L'|');
         p.key = e.substr(0, a);
         if (a != std::wstring::npos) {
@@ -410,9 +413,8 @@ static bool SaveFidoKey(const Bytes& x, const Bytes& y, const Bytes& aaguid) {
     Config cur;
     LoadConfig(cur);
     if (cur.keyFormat < 3) cur.keys.clear(); // passkeys from older versions used another rpId
-    Config saved = g_cfg; g_cfg = cur; g_cfg.keyFormat = 3;
-    std::vector<Phone> phones = Phones();
-    g_cfg = saved;
+    cur.keyFormat = 3;
+    std::vector<Phone> phones = PhonesOf(cur); // runs on the pairing thread: never touch g_cfg here
     if ((int)phones.size() >= MAX_PHONES) return false;
     SYSTEMTIME st; GetLocalTime(&st);
     wchar_t date[32]; swprintf_s(date, L"%04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
@@ -629,9 +631,9 @@ static void PaintApp(Graphics& g, REAL t) {
     Text(g, L"KeyLink", 62, 26, 160, 24, 16, FontStyleBold, C_TEXT);
 
     const wchar_t* nav[] = { L"Overview", L"Phones", L"Windows account", L"Ask the owner" };
-    int sel = (g_page == P_PAIR || g_page == P_PHONES || g_page == P_PAIRED) ? 1 : g_page == P_ACCOUNT ? 2 : g_page == P_LINK ? 3 : 0;
+    int sel = (g_page == P_PAIR || g_page == P_PHONES || g_page == P_PAIRED) ? 1 : (g_page == P_ACCOUNT || g_page == P_CHANGEPW) ? 2 : g_page == P_LINK ? 3 : g_page == P_LOOK ? 4 : 0;
     for (int i = 0; i < 4; i++) {
-        REAL y = 92 + i * 46.0f;
+        REAL y = 92 + i * 44.0f;
         if (i == sel) FillRound(g, C_CHIP, 16, y - 10, SIDE - 32, 40, 10);
         SolidBrush db(i == sel ? C_BRASS : C_DIM); FE(g, &db, 36, y + 6, 8, 8);
         Text(g, nav[i], 60, y, 160, 22, 14, i == sel ? FontStyleBold : FontStyleRegular, i == sel ? C_TEXT : C_MUTED);
@@ -666,6 +668,21 @@ static void PaintApp(Graphics& g, REAL t) {
             field(L"Password", 272, fp);
             if (!g_err.empty()) Text(g, g_err, CX, 328, CW, 40, 13, FontStyleRegular, C_RED);
         }
+    } else if (g_page == P_LOOK) {
+        header(L"LOCK SCREEN", L"Lock screen design", L"Pick a background, then press Apply.");
+    } else if (g_page == P_CHANGEPW) {
+        header(L"WINDOWS PASSWORD", L"Change your password",
+               L"The new password becomes your Windows password, and KeyLink saves it so unlocking keeps working.");
+        bool f1 = GetFocus() == g_pass, f2 = GetFocus() == g_pass2, f3 = GetFocus() == g_pass3;
+        auto field = [&](const wchar_t* label, REAL y, bool focus) {
+            Text(g, label, CX, y - 22, CW, 18, 13, FontStyleBold, C_MUTED);
+            FillRound(g, C_SURF, CX, y, CW, 44, 10);
+            StrokeRound(g, focus ? C_BRASS : C_LINE, CX, y, CW, 44, 10, focus ? 1.6f : 1);
+        };
+        field(L"Current password", 180, f1);
+        field(L"New password", 252, f2);
+        field(L"Confirm new password", 324, f3);
+        if (!g_err.empty()) Text(g, g_err, CX, 374, CW, 40, 13, FontStyleRegular, C_RED);
     } else if (g_page == P_PAIRED) {
         auto ph = Phones();
         int n = (int)ph.size();
@@ -766,7 +783,8 @@ static void PaintApp(Graphics& g, REAL t) {
         };
         row(L"Lock screen", active ? L"Active" : L"Not set up", active ? C_GREEN : C_RED);
         row(L"iPhones", std::to_wstring(g_fidoKeys) + L" paired", g_fidoKeys ? C_GREEN : C_RED);
-        row(L"Account", g_cfg.user.empty() ? L"—" : g_cfg.domain + L"\\" + g_cfg.user, C_DIM);
+        std::wstring acct = g_cfg.user.empty() ? L"—" : (g_cfg.domain.size() + g_cfg.user.size() > 20 ? g_cfg.user : g_cfg.domain + L"\\" + g_cfg.user);
+        row(L"Account", acct, C_DIM);
         row(L"Bluetooth", g_bt < 0 ? L"Checking…" : g_bt ? L"On" : L"Off — turn it on", g_bt < 0 ? C_BRASS : g_bt ? C_GREEN : C_RED);
         row(L"Ask owner", g_cfg.linkUnlock ? L"On" : L"Off", g_cfg.linkUnlock ? C_GREEN : C_DIM);
     }
@@ -788,7 +806,7 @@ static void DrawThemeCard(DRAWITEMSTRUCT* d, int id) {
         Graphics g(&buf);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
-        SolidBrush bg(L_BG); FR(g, &bg, 0, 0, w, h);
+        SolidBrush bg(g_app ? C_BG : L_BG); FR(g, &bg, 0, 0, w, h);
         REAL tw = w - 8, th = tw * 9 / 16;
         GraphicsState st = g.Save();
         GraphicsPath clip; RoundPath(clip, 4, 4, tw, th, 8);
@@ -805,7 +823,7 @@ static void DrawThemeCard(DRAWITEMSTRUCT* d, int id) {
         g.Restore(st);
         bool sel = g_theme == id, hv = Hover(d->hwndItem);
         StrokeRound(g, sel ? C_BRASS : hv ? L_BORDER : L_LINE, 2, 2, tw + 4, th + 4, 10, sel ? 3.0f : 1.5f);
-        Text(g, theme::NAMES[id], 4, th + 12, tw, 20, 14, FontStyleBold, L_TEXT);
+        Text(g, theme::NAMES[id], 4, th + 12, tw, 20, 14, FontStyleBold, g_app ? C_TEXT : L_TEXT);
         if (sel) CheckMark(g, tw - 10, 18, C_BRASS, L_BG);
     }
     Graphics out(d->hDC);
@@ -821,7 +839,7 @@ static void DrawButton(DRAWITEMSTRUCT* d) {
     bool pressed = (d->itemState & ODS_SELECTED) != 0, disabled = (d->itemState & ODS_DISABLED) != 0, hv = Hover(d->hwndItem) && !disabled;
     wchar_t label[64]; GetWindowTextW(d->hwndItem, label, 64);
     bool onCard = d->CtlID >= ID_DEL0 && d->CtlID < ID_DEL0 + 5;
-    Color parent = g_app ? (d->CtlID == ID_UNINST || d->CtlID == ID_LINK ? C_SIDE : onCard ? C_SURF : C_BG) : (d->CtlID == ID_BROWSE ? L_BG : L_BAR);
+    Color parent = g_app ? (d->CtlID == ID_UNINST || d->CtlID == ID_LINK || d->CtlID == ID_LOOK ? C_SIDE : onCard ? C_SURF : C_BG) : (d->CtlID == ID_BROWSE ? L_BG : L_BAR);
     SolidBrush bg(parent); FR(g, &bg, 0.0f, 0.0f, w, h);
     REAL r = g_app ? 10.0f : 6.0f;
     if (d->CtlID == ID_NEXT) {
@@ -847,29 +865,43 @@ static void ShowPage(Page p) {
     g_err.clear();
     g_pageT0 = GetTickCount();
     bool inst = !g_app;
-    Show(g_back, (inst && (p == I_LOCATION || p == I_THEME)) || (g_app && (p == P_PAIR || p == P_ACCOUNT || p == P_LINK || p == P_PHONES) && !g_cfg.user.empty()));
+    Show(g_back, (inst && (p == I_LOCATION || p == I_THEME)) || (g_app && (p == P_PAIR || p == P_ACCOUNT || p == P_LINK || p == P_PHONES || p == P_CHANGEPW || p == P_LOOK) && !g_cfg.user.empty()));
     int phoneCount = (int)Phones().size();
     Show(g_devName, p == P_PAIRED);
     Show(g_more, (p == P_PAIRED || p == P_PHONES) && phoneCount < MAX_PHONES);
     SetWindowTextW(g_more, p == P_PHONES ? (phoneCount ? L"Add another phone" : L"Add a phone") : L"Add another phone");
     for (int i = 0; i < MAX_PHONES; i++) Show(g_del[i], p == P_PHONES && i < phoneCount);
     Show(g_link, p == P_APP);
+    Show(g_look, p == P_APP);
     Show(g_linkoff, p == P_LINK);
     if (p == P_LINK) SetWindowTextW(g_linkoff, g_cfg.linkUnlock ? L"Turn off" : L"Turn on");
     Show(g_cancel, inst && p != I_DONE);
     Show(g_browse, p == I_LOCATION);
     Show(g_path, p == I_LOCATION);
     Show(g_launch, p == I_DONE);
-    for (HWND b : g_themeBtn) Show(b, p == I_THEME);
+    for (int i = 0; i < theme::COUNT; i++) {
+        Show(g_themeBtn[i], p == I_THEME || p == P_LOOK);
+        if (p == P_LOOK) { int cw = 180, ch = (cw - 8) * 9 / 16 + 34, x0 = CX + (CW - 2 * cw - 20) / 2;
+            SetWindowPos(g_themeBtn[i], nullptr, x0 + (i % 2) * (cw + 20), 140 + (i / 2) * (ch + 6), cw, ch, SWP_NOZORDER); }
+    }
     Show(g_user, p == P_ACCOUNT);
     Show(g_pass, p == P_ACCOUNT);
     Show(g_nopass, false); // a real Windows password is required
-    Show(g_pass2, false);
+    Show(g_pass2, p == P_CHANGEPW);
+    Show(g_pass3, p == P_CHANGEPW);
+    Show(g_chpw, false);
+    if (p == P_CHANGEPW) {
+        Show(g_pass, true);
+        SetWindowPos(g_pass, nullptr, CX + 14, 191, CW - 28, 24, SWP_NOZORDER);
+        SetWindowPos(g_pass2, nullptr, CX + 14, 263, CW - 28, 24, SWP_NOZORDER);
+        SetWindowPos(g_pass3, nullptr, CX + 14, 335, CW - 28, 24, SWP_NOZORDER);
+        for (HWND e : { g_pass, g_pass2, g_pass3 }) SetWindowTextW(e, L"");
+    }
     Show(g_add, p == P_APP);
     Show(g_acct, p == P_APP);
     Show(g_uninst, p == P_APP);
     const wchar_t* next = p == I_WELCOME ? L"Next" : p == I_LOCATION ? L"Next" : p == I_THEME ? L"Install" : p == I_PROGRESS ? L"Next" : p == I_DONE ? L"Finish"
-                        : p == P_ACCOUNT ? L"Save" : p == P_PAIR ? L"Done" : p == P_PAIRED ? L"Finish" : L"Lock PC now";
+                        : p == P_ACCOUNT ? L"Save" : p == P_PAIR ? L"Done" : p == P_PAIRED ? L"Finish" : p == P_CHANGEPW ? L"Change" : p == P_LOOK ? L"Apply" : L"Lock PC now";
     SetWindowTextW(g_next, next);
     Show(g_next, p != P_PAIR && p != P_LINK && p != P_PHONES);
     if (g_app) { // Back sits next to the main button, or takes its place when there is none
@@ -941,7 +973,57 @@ static void RefreshPasswordMode() {
     SetWindowPos(g_pass2, nullptr, CX + 14, 335, CW - 28, 24, SWP_NOZORDER);
     ShowWindow(g_pass2, g_needNewPass && g_page == P_ACCOUNT ? SW_SHOW : SW_HIDE);
     SetWindowTextW(g_next, g_needNewPass ? L"Set password" : L"Save");
+    ShowWindow(g_chpw, g_page == P_ACCOUNT && !g_needNewPass && PasswordSaved() ? SW_SHOW : SW_HIDE);
     InvalidateRect(g_wnd, nullptr, FALSE);
+}
+
+// Saves `pass` (encrypted) as the password KeyLink signs in with.
+static bool StoreKeyLinkPassword(const std::wstring& pass) {
+    Bytes plain((const uint8_t*)pass.data(), (const uint8_t*)pass.data() + pass.size() * sizeof(wchar_t)), blob;
+    bool ok = DpapiProtect(plain, blob);
+    SecureZeroMemory(plain.data(), plain.size());
+    HKEY k = ok ? OpenCfgWrite() : nullptr;
+    if (!k) return false;
+    RegSetValueExW(k, L"Password", 0, REG_BINARY, blob.data(), (DWORD)blob.size());
+    SetDword(k, L"PasswordSet", 1);
+    RegCloseKey(k);
+    return true;
+}
+
+// Change the Windows password (current -> new); Windows checks the current one.
+// The new password is saved for KeyLink too, so unlocking keeps working.
+static void ChangePassword() {
+    wchar_t a[512] = {}, b[512] = {}, c[512] = {};
+    GetWindowTextW(g_pass, a, 512); GetWindowTextW(g_pass2, b, 512); GetWindowTextW(g_pass3, c, 512);
+    std::wstring cur = a, nw = b;
+    bool match = wcscmp(b, c) == 0;
+    SecureZeroMemory(a, sizeof(a)); SecureZeroMemory(b, sizeof(b)); SecureZeroMemory(c, sizeof(c));
+    auto done = [&](const std::wstring& err) {
+        if (!cur.empty()) SecureZeroMemory(&cur[0], cur.size() * sizeof(wchar_t));
+        if (!nw.empty()) SecureZeroMemory(&nw[0], nw.size() * sizeof(wchar_t));
+        g_err = err; InvalidateRect(g_wnd, nullptr, FALSE);
+    };
+    if (cur.empty()) return done(L"Enter your current Windows password.");
+    if (nw.size() < 4) return done(L"Choose a new password with at least 4 characters.");
+    if (!match) return done(L"The two new passwords do not match.");
+    if (nw == cur) return done(L"The new password is the same as the current one.");
+    SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    NET_API_STATUS st = NetUserChangePassword(nullptr, g_cfg.user.c_str(), cur.c_str(), nw.c_str());
+    if (st != NERR_Success) {
+        AppLog(L"change Windows password failed: " + std::to_wstring(st));
+        return done(st == ERROR_INVALID_PASSWORD ? L"The current password is not correct."
+                  : st == NERR_PasswordTooShort ? L"Windows rejected the new password: it does not meet the password rules on this PC (length, history or complexity)."
+                  : st == NERR_UserNotFound ? L"This is not a local account. Change the password in Settings › Accounts or on account.microsoft.com, then update it in KeyLink."
+                  : L"Could not change the password (error " + std::to_wstring(st) + L").");
+    }
+    bool saved = StoreKeyLinkPassword(nw);
+    AppLog(L"Windows password changed for " + g_cfg.domain + L"\\" + g_cfg.user + (saved ? L"; saved for KeyLink" : L"; NOT saved for KeyLink"));
+    done(L"");
+    ReloadConfig();
+    MessageBoxW(g_wnd, saved ? L"Your Windows password has been changed.\n\nKeyLink will use the new password from now on."
+                             : L"Your Windows password has been changed, but KeyLink could not save it. Enter it on the Windows account page.",
+                L"KeyLink", saved ? MB_ICONINFORMATION : MB_ICONWARNING);
+    ShowPage(saved ? P_APP : P_ACCOUNT);
 }
 
 static void SaveNewPhoneName() {
@@ -1068,12 +1150,17 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_acct = MakeButton(h, L"Account", ID_ACCT, CX + 142, H - 68, 110, 44);
         g_uninst = MakeButton(h, L"Uninstall", ID_UNINST, 24, H - 112, SIDE - 48, 40);
         g_link = MakeButton(h, L"Ask the owner", ID_LINK, 24, H - 162, SIDE - 48, 40);
+        g_look = MakeButton(h, L"Lock screen", ID_LOOK, 24, H - 212, SIDE - 48, 40);
         g_linkoff = MakeButton(h, L"Turn off", ID_LINKOFF, CX, H - 68, 130, 44);
         wchar_t sam[512]; ULONG sl = 512;
         std::wstring def = GetUserNameExW(NameSamCompatible, sam, &sl) ? sam : L"";
         g_user = CreateWindowW(L"EDIT", def.c_str(), WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, CX + 14, 201, CW - 28, 24, h, (HMENU)ID_USER, nullptr, nullptr);
         g_pass = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD, CX + 14, 283, CW - 28, 24, h, (HMENU)ID_PASS, nullptr, nullptr);
         g_pass2 = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD, CX + 14, 335, CW - 28, 24, h, (HMENU)(INT_PTR)(ID_PASS + 100), nullptr, nullptr);
+        g_pass3 = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD, CX + 14, 335, CW - 28, 24, h, (HMENU)(INT_PTR)(ID_PASS + 101), nullptr, nullptr);
+        SendMessageW(g_pass3, WM_SETFONT, (WPARAM)CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"), TRUE);
+        SendMessageW(g_pass3, EM_SETPASSWORDCHAR, L'\x25CF', 0);
+        g_chpw = MakeButton(h, L"Change password", ID_CHPW, CX, H - 68, 180, 44);
         SendMessageW(g_pass2, WM_SETFONT, (WPARAM)CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"), TRUE);
         SendMessageW(g_pass2, EM_SETPASSWORDCHAR, L'\x25CF', 0);
         for (HWND c : { g_path, g_launch, g_user, g_pass }) SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE);
@@ -1092,6 +1179,17 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_TIMER:
+        // keep the app in step with what is saved (pairing thread, the lock screen, another KeyLink window)
+        if (g_app && !g_demo && (g_page == P_APP || g_page == P_PHONES)) {
+            static DWORD lastReload = 0;
+            if (GetTickCount() - lastReload > 2000) {
+                lastReload = GetTickCount();
+                std::vector<std::wstring> before = g_cfg.keys;
+                bool linkBefore = g_cfg.linkUnlock;
+                ReloadConfig();
+                if (g_cfg.keys != before || g_cfg.linkUnlock != linkBefore) ShowPage(g_page); // re-layout (Remove buttons, counts)
+            }
+        }
         if (g_page == I_PROGRESS) {
             // advance the progress bar; run each real install step when the bar reaches it
             float target = std::min(1.0f, (GetTickCount() - g_pageT0) / 2600.0f);
@@ -1155,6 +1253,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 DestroyWindow(h);
             }
             else if (g_page == P_ACCOUNT) AccountSave(false);
+            else if (g_page == P_CHANGEPW) ChangePassword();
+            else if (g_page == P_LOOK) {
+                bool ok = ApplyLockScreenTheme(g_theme);
+                MessageBoxW(h, ok ? (std::wstring(L"Lock screen design set to ") + theme::NAMES[g_theme] + L".\n\nPress Win + L to see it.").c_str()
+                                  : L"Could not set the lock screen design.", L"KeyLink", ok ? MB_ICONINFORMATION : MB_ICONERROR);
+                if (ok) ShowPage(P_APP);
+            }
             else if (g_page == P_PAIRED) { SaveNewPhoneName(); ShowPage(P_APP); }
             else if (g_page == P_APP) LockWorkStation();
             break;
@@ -1164,6 +1269,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             else if (g_page == P_PAIR) { StopPairing(); ShowPage(Phones().empty() ? P_APP : P_PHONES); }
             else if (g_page == P_LINK || g_page == P_PHONES) { StopPairing(); ShowPage(P_APP); }
             else if (g_page == P_ACCOUNT) ShowPage(P_APP);
+            else if (g_page == P_CHANGEPW) ShowPage(P_ACCOUNT);
+            else if (g_page == P_LOOK) ShowPage(P_APP);
             break;
         case ID_CANCEL:
             if (MessageBoxW(h, L"Are you sure you want to quit KeyLink Setup?", L"KeyLink Setup", MB_YESNO | MB_ICONQUESTION) == IDYES) DestroyWindow(h);
@@ -1192,6 +1299,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             break;
         }
         case ID_ACCT: ShowPage(P_ACCOUNT); break;
+        case ID_CHPW: ShowPage(P_CHANGEPW); break;
+        case ID_LOOK: g_theme = (int)ReadCfgDword(L"Theme") % theme::COUNT; ShowPage(P_LOOK); break;
         case ID_LINK: ShowPage(P_LINK); break;
         case ID_LINKOFF: {
             bool turnOn = !g_cfg.linkUnlock;
