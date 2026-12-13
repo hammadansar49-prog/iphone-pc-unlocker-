@@ -165,6 +165,21 @@ static bool WriteEmbeddedDll(const std::wstring& path) {
 }
 
 // One install step at a time so the progress page can show them. Returns false + g_err on failure.
+// Windows policy "Assign a default credential provider": LogonUI otherwise shows the provider
+// used last (e.g. the password after one password sign-in) instead of KeyLink.
+static void SetDefaultProvider(bool on) {
+    const wchar_t* pol = L"SOFTWARE\\Policies\\Microsoft\\Windows\\System";
+    if (on) { if (HKEY k = CreateKey(pol)) { SetStr(k, L"DefaultCredentialProvider", CLSID_STR); RegCloseKey(k); } }
+    else {
+        HKEY k = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, pol, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &k) == ERROR_SUCCESS) {
+            wchar_t cur[64] = {}; DWORD sz = sizeof(cur);
+            if (RegQueryValueExW(k, L"DefaultCredentialProvider", nullptr, nullptr, (BYTE*)cur, &sz) == ERROR_SUCCESS && _wcsicmp(cur, CLSID_STR) == 0)
+                RegDeleteValueW(k, L"DefaultCredentialProvider");
+            RegCloseKey(k);
+        }
+    }
+}
 static bool InstallStepImpl(int step);
 static bool InstallStep(int step) {
     static const wchar_t* names[] = { L"copy files", L"register lock screen", L"shortcuts", L"apps entry" };
@@ -204,6 +219,7 @@ static bool InstallStepImpl(int step) {
         k = CreateKey(std::wstring(CP_KEY) + CLSID_STR);
         if (!k) { g_err = L"Could not register the lock screen sign-in."; return false; }
         SetStr(k, nullptr, L"KeyLink"); RegCloseKey(k);
+        SetDefaultProvider(true); // show KeyLink first, even after a password sign-in
         return true;
     }
     case 2: // shortcuts
@@ -243,6 +259,7 @@ static bool Uninstall(HWND owner = nullptr) {
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, (std::wstring(CP_KEY) + CLSID_STR).c_str());
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, (std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + CLSID_STR).c_str());
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, QRU_REG_KEY);
+    SetDefaultProvider(false);
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, UNINSTALL_KEY);
     for (const wchar_t* f : { L"\\KeyLinkCP.dll", L"\\KeyLink.exe", L"\\KeyLinkSetup.exe" }) {
         std::wstring p = dir + f;
@@ -922,6 +939,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     g_installDir = InstalledDir();
     if (g_app) ReloadConfig();
     if (g_app && !g_demo) {
+        SetDefaultProvider(true);
         // self-repair: put the Desktop / Start menu shortcuts back if something removed them
         std::wstring exe = g_installDir + L"\\KeyLink.exe";
         if (GetFileAttributesW(exe.c_str()) != INVALID_FILE_ATTRIBUTES) {
